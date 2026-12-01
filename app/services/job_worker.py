@@ -5,7 +5,6 @@ Run as: python -m app.services.job_worker
 
 from __future__ import annotations
 
-import gc
 import io
 import logging
 import os
@@ -21,10 +20,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pypdf
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.db import SessionLocal
+from app.core.memory import release_memory
 from app.models import (
     JobEvent,
     JobEventLevel,
@@ -97,6 +97,7 @@ def extract_text_from_pdf(source) -> str:
     disk instead of being copied into a second full-size buffer in memory.
     """
     handle = None
+    reader = None
     try:
         if isinstance(source, (bytes, bytearray)):
             handle = io.BytesIO(source)
@@ -114,7 +115,13 @@ def extract_text_from_pdf(source) -> str:
     except Exception:
         return ""
     finally:
-        # Only close what we opened ourselves.
+        # Give the parsed PDF object model back, then only close what we
+        # opened ourselves.
+        if reader is not None:
+            try:
+                reader.close()
+            except Exception:
+                pass
         if handle is not None and handle is not source:
             try:
                 handle.close()
@@ -136,22 +143,6 @@ def materialise_upload_file(storage, key: str) -> Path:
         return Path(handle.name)
     finally:
         handle.close()
-
-
-def release_memory() -> None:
-    """Give a finished file's memory back to the OS.
-
-    pypdf's object model plus the page text costs several times the PDF's size,
-    and glibc keeps those arenas after the objects are freed, so without this a
-    bulk run leaves the container at its high-water mark until it restarts.
-    """
-    gc.collect()
-    try:
-        import ctypes
-
-        ctypes.CDLL("libc.so.6").malloc_trim(0)
-    except (OSError, AttributeError):
-        pass
 
 
 def _clean_title_line(line: str) -> str:
@@ -886,18 +877,37 @@ def _make_pass_progress_recorder(*, job_id, bulk_id, file_id, chunks_total):
     def record(mode: str, round_index: int, ok: bool, error: str | None) -> None:
         db = SessionLocal()
         try:
-            row = db.get(BulkAIUploadFile, file_id)
-            if row is None:
+            snapshot = db.execute(
+                select(
+                    BulkAIUploadFile.chunks_completed,
+                    BulkAIUploadFile.chunks_total,
+                ).where(BulkAIUploadFile.id == file_id)
+            ).first()
+            if snapshot is None:
                 return
-            total = chunks_total or row.chunks_total or 0
-            chunk_no = (row.chunks_completed or 0) + 1
+            chunk_no = (snapshot.chunks_completed or 0) + 1
+            total = chunks_total or snapshot.chunks_total or 0
             where = f"chunk {chunk_no}/{total or '?'} round {round_index} · {mode}"
             if ok:
-                row.passes_completed = (row.passes_completed or 0) + 1
+                db.execute(
+                    update(BulkAIUploadFile)
+                    .where(BulkAIUploadFile.id == file_id)
+                    .values(
+                        passes_completed=func.coalesce(BulkAIUploadFile.passes_completed, 0) + 1,
+                        current_stage=where[:160],
+                        last_event_at=datetime.utcnow(),
+                    )
+                )
             else:
-                row.passes_failed = (row.passes_failed or 0) + 1
-            row.current_stage = where[:160]
-            row.last_event_at = datetime.utcnow()
+                db.execute(
+                    update(BulkAIUploadFile)
+                    .where(BulkAIUploadFile.id == file_id)
+                    .values(
+                        passes_failed=func.coalesce(BulkAIUploadFile.passes_failed, 0) + 1,
+                        current_stage=where[:160],
+                        last_event_at=datetime.utcnow(),
+                    )
+                )
             db.add(
                 JobEvent(
                     job_id=job_id,
@@ -913,6 +923,7 @@ def _make_pass_progress_recorder(*, job_id, bulk_id, file_id, chunks_total):
             )
             db.commit()
         except Exception as exc:  # noqa: BLE001
+            db.rollback()
             print(f"[job-worker] pass progress not recorded: {exc}", flush=True)
         finally:
             db.close()
