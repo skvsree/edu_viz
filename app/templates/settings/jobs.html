@@ -14,7 +14,7 @@
       </div>
     {% endif %}
 
-    {% set active_count = active_tab_bulks|length %}
+    {% set active_count = active_total %}
       {% set history_count = history_total %}
       <div class="jobs-page__tabs" role="tablist" aria-label="Job sections">
         <a
@@ -53,9 +53,7 @@
           {% set bulk = bulk_entry.bulk %}
           {% set job_count = bulk_entry.job_count %}
           {% if bulk %}
-          {% set file_groups = bulk_jobs_by_file.get(bulk_id, []) %}
-          {% set output_decks = bulk_output_decks.get(bulk_id, []) %}
-          {% set file_counts = bulk_file_counts.get(bulk_id, {'completed': 0, 'processing': 0, 'failed': 0, 'pending': 0}) %}
+                              {% set file_counts = bulk_file_counts.get(bulk_id, {'completed': 0, 'processing': 0, 'failed': 0, 'pending': 0, 'stopped': 0}) %}
           <article class="jobs-bulk-card" data-bulk-id="{{ bulk_id }}">
             <header class="jobs-bulk-card__header">
               <div class="jobs-bulk-card__title-row jobs-bulk-card__title-row--compact">
@@ -145,171 +143,30 @@
                 </span>
               </div>
 
+              {% set subfile_total = file_counts.completed + file_counts.processing + file_counts.failed + file_counts.pending + file_counts.stopped %}
+              {% if subfile_total > 0 %}
+              <div class="jobs-subfile-progress" title="{{ file_counts.completed }}/{{ subfile_total }} files complete">
+                <div class="jobs-subfile-progress__bar" role="img" aria-label="{{ file_counts.completed }} of {{ subfile_total }} files complete">
+                  <span class="jobs-subfile-progress__seg jobs-subfile-progress__seg--completed" style="width: {{ ((file_counts.completed / subfile_total) * 100)|round(1) }}%"></span>
+                  <span class="jobs-subfile-progress__seg jobs-subfile-progress__seg--processing" style="width: {{ ((file_counts.processing / subfile_total) * 100)|round(1) }}%"></span>
+                  <span class="jobs-subfile-progress__seg jobs-subfile-progress__seg--failed" style="width: {{ ((file_counts.failed / subfile_total) * 100)|round(1) }}%"></span>
+                </div>
+                <span class="jobs-subfile-progress__label">{{ file_counts.completed }}/{{ subfile_total }} files</span>
+              </div>
+              {% endif %}
+
               <div class="jobs-bulk-second-line">
-                {% if output_decks %}
-                  <details class="jobs-bulk-files-details">
+                {% if subfile_total > 0 %}
+                  <details class="jobs-bulk-files-details" data-files-url="/settings/jobs/bulk/{{ bulk_id }}/files" data-lazy-files>
                     <summary class="jobs-bulk-files-details__summary">
                       <span class="jobs-bulk-files-details__toggle-label">Show files</span>
                       <span class="jobs-bulk-files-details__toggle-label jobs-bulk-files-details__toggle-label--open">Hide files</span>
                     </summary>
-                    <div class="jobs-files-table-wrap">
-                      <table class="jobs-files-table">
-                        <thead>
-                          <tr>
-                            <th>Child file</th>
-                            <th>Status</th>
-                            <th>Deck</th>
-                            <th>Progress</th>
-                            <th>Cards</th>
-                            <th>MCQs</th>
-                            <th>Attempts</th>
-                            <th>Actions</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {% for file_group in output_decks %}
-                          {% set latest = file_group.latest_file %}
-                          {% set latest_status = (latest.status or '').lower() %}
-                          {% set is_running = latest_status in ['pending', 'processing'] %}
-                          {% set is_failed = latest_status == 'failed' %}
-                          {% set can_retry_file = latest_status in ['failed', 'stopped'] %}
-                          {% set can_force_retry_file = latest_status in ['pending', 'processing', 'failed', 'completed', 'stopped'] %}
-                          {% set can_cancel_file = latest_status in ['pending', 'processing'] %}
-                          <tr class="jobs-files-table__row {% if is_failed %}jobs-files-table__row--failed{% elif is_running %}jobs-files-table__row--running{% endif %}">
-                            <td data-label="Child file">
-                              <div class="jobs-file-cell">
-                                <div class="jobs-file-cell__name">{{ file_group.display_title }}</div>
-                                <div class="jobs-file-cell__deck-name-muted">{{ file_group.filename }}</div>
-                                <div class="jobs-file-cell__deck-name">
-                                  {% if latest.created_deck_id %}
-                                    <a class="jobs-inline-link jobs-inline-link--subtle" href="/decks/{{ latest.created_deck_id }}">{{ latest.deck_name or ('Deck #' ~ latest.created_deck_id) }}</a>
-                                  {% else %}
-                                    <span class="jobs-file-cell__deck-name-muted">No deck yet</span>
-                                  {% endif %}
-                                </div>
-                              </div>
-                            </td>
-                            <td data-label="Status">
-                              <span class="jobs-status {{ 'jobs-status--running' if is_running else 'jobs-status--completed' if latest_status == 'completed' else 'jobs-status--failed' }}">
-                                {% if is_running %}
-                                  <span class="jobs-inline-loader" aria-hidden="true"></span>
-                                {% endif %}
-                                {{ latest_status|capitalize if latest_status else 'Pending' }}
-                              </span>
-                            </td>
-                            <td data-label="Deck">
-                              {% if latest.created_deck_id %}
-                                <a class="jobs-inline-link" href="/decks/{{ latest.created_deck_id }}">Latest deck</a>
-                              {% else %}
-                                —
-                              {% endif %}
-                            </td>
-                            <td data-label="Progress">
-                              {% if latest.chunks_total %}
-                                <div class="jobs-progress">
-                                  <div class="jobs-progress__line">
-                                    chunk {{ latest.chunks_completed or 0 }}/{{ latest.chunks_total }}
-                                    · passes {{ latest.passes_completed or 0 }}/{{ latest.passes_total }}
-                                    {% if latest.passes_failed %}· <span class="jobs-progress__failed">{{ latest.passes_failed }} failed</span>{% endif %}
-                                  </div>
-                                  {% if latest.current_stage %}
-                                    <div class="jobs-progress__stage">{{ latest.current_stage }}</div>
-                                  {% endif %}
-                                </div>
-                              {% else %}
-                                —
-                              {% endif %}
-                            </td>
-                            <td data-label="Cards">{{ latest.flashcards_generated or 0 }}</td>
-                            <td data-label="MCQs">{{ latest.mcqs_generated or 0 }}</td>
-                            <td data-label="Attempts">{{ file_group.jobs|length }}</td>
-                            <td data-label="Actions">
-                              <div class="jobs-attempt-row__actions jobs-attempt-row__actions--inline">
-                                <button
-                                  type="button"
-                                  class="jobs-log-toggle"
-                                  data-log-url="/settings/jobs/files/{{ latest.id }}/events"
-                                  data-log-target="jobs-log-{{ latest.id }}"
-                                >
-                                  Log
-                                </button>
-                                {% set is_legacy_file_group = not file_group.child_file %}
-                                {% if can_retry_file %}
-                                  <button
-                                    type="button"
-                                    class="jobs-open-retry-modal"
-                                    data-retry-scope="file"
-                                    data-bulk-id="{{ bulk_id }}"
-                                    data-file-id="{{ file_group.id }}"
-                                    data-filename="{{ file_group.filename }}"
-                                     data-title="{{ file_group.display_title or latest.extracted_title or latest.original_filename or bulk.filename or ('File ' ~ loop.index) }}"
-
-                                    data-file-status="{{ latest_status or 'pending' }}"
-                                    data-confirm-title="Retry failed file?"
-                                    data-confirm-body="{{ 'This will retry only this failed file and start with a fresh deck.' if not is_legacy_file_group else 'This legacy upload row has no child file record, so retry will restart the whole ZIP upload.' }}"
-                                    data-confirm-label="Retry file"
-                                     data-action-url="{{ '/api/v1/bulk-ai-upload/' ~ bulk_id ~ '/resume?file_id=' ~ file_group.id if not is_legacy_file_group else '/api/v1/bulk-ai-upload/' ~ bulk_id ~ '/resume' }}"
-                                    data-wipe-preview-url="/api/v1/bulk-ai-upload/files/{{ latest.id }}/regeneration-preview"
-
-                                  >
-                                    Retry
-                                  </button>
-                                {% endif %}
-                                {% if can_force_retry_file and latest.created_deck_id and not is_legacy_file_group %}
-                                  <button
-                                    type="button"
-                                    class="jobs-open-retry-modal jobs-open-retry-modal--force"
-                                    data-retry-scope="file-force"
-                                    data-bulk-id="{{ bulk_id }}"
-                                    data-file-id="{{ file_group.id }}"
-                                    data-filename="{{ file_group.filename }}"
-                                     data-title="{{ file_group.display_title or latest.extracted_title or latest.original_filename or bulk.filename or ('File ' ~ loop.index) }}"
-
-                                    data-file-status="{{ latest_status or 'pending' }}"
-                                    data-confirm-title="Force retry this file?"
-                                    data-confirm-body="This will delete the old generated deck content and create a fresh retry attempt for this file."
-                                    data-confirm-label="Force retry"
-                                    data-success-message="Retry started. Click OK to refresh job details."
-                                    data-action-url="/api/v1/bulk-ai-upload/{{ bulk_id }}/resume?deck_id={{ latest.created_deck_id }}&force=1"
-                                    data-wipe-preview-url="/api/v1/bulk-ai-upload/files/{{ latest.id }}/regeneration-preview"
-                                  >
-                                    Force retry
-                                  </button>
-                                {% endif %}
-                                {% if can_cancel_file and not is_legacy_file_group %}
-                                  <button
-                                    type="button"
-                                    class="jobs-open-retry-modal jobs-open-retry-modal--force"
-                                    data-retry-scope="cancel-file"
-                                    data-bulk-id="{{ bulk_id }}"
-                                    data-file-id="{{ file_group.id }}"
-                                    data-filename="{{ file_group.filename }}"
-                                     data-title="{{ file_group.display_title or latest.extracted_title or latest.original_filename or bulk.filename or ('File ' ~ loop.index) }}"
-
-                                    data-file-status="{{ latest_status or 'pending' }}"
-                                    data-confirm-title="Cancel this file?"
-                                    data-confirm-body="This will stop processing for this file."
-                                    data-confirm-label="Cancel file"
-                                    data-success-message="File cancel requested. Click OK to refresh job details."
-                                    data-action-url="/api/v1/bulk-ai-upload/{{ bulk_id }}/cancel?file_id={{ file_group.id }}"
-                                  >
-                                    Cancel
-                                  </button>
-                                {% endif %}
-                              </div>
-                            </td>
-                          </tr>
-                          <tr class="jobs-log-row" id="jobs-log-{{ latest.id }}" hidden>
-                            <td colspan="8">
-                              <pre class="jobs-log-pre" data-log-url="/settings/jobs/files/{{ latest.id }}/events">Open to load this file's log.</pre>
-                            </td>
-                          </tr>
-                        {% endfor %}
-                      </tbody>
-                    </table>
-                  </div>
+                    <div class="jobs-files-table-wrap" data-files-body>
+                      <p class="muted jobs-files-loading">Loading files…</p>
+                    </div>
                   </details>
-{% elif not file_groups and bulk.status == 'failed' and not bulk.error_message %}
+{% elif bulk.status == 'failed' and not bulk.error_message %}
                   <details class="jobs-inline-file jobs-inline-file--failed" open>
                     <summary class="jobs-inline-file__summary">
                       <span class="jobs-inline-file__name">{{ bulk.filename or 'Upload' }}</span>
@@ -358,6 +215,20 @@
         {% endfor %}
       </div>
     {% endif %}
+
+      {% if active_tab == "active" and active_total_pages > 1 %}
+        <nav class="jobs-pagination" aria-label="Active pages">
+          <span class="jobs-pagination__summary">Page {{ active_page }} of {{ active_total_pages }}</span>
+          <div class="jobs-pagination__links">
+            {% if active_page > 1 %}
+              <a class="jobs-pagination__link" href="/settings/jobs?tab=active&page={{ active_page - 1 }}">← Previous</a>
+            {% endif %}
+            {% if active_page < active_total_pages %}
+              <a class="jobs-pagination__link" href="/settings/jobs?tab=active&page={{ active_page + 1 }}">Next →</a>
+            {% endif %}
+          </div>
+        </nav>
+      {% endif %}
 
       {% if active_tab == "history" and history_total_pages > 1 %}
         <nav class="jobs-pagination" aria-label="History pages">
@@ -563,6 +434,37 @@
     margin-top: 0.7rem;
     padding-top: 0.7rem;
     border-top: 1px solid color-mix(in srgb, var(--border-color) 62%, #94a3b8 38%);
+  }
+
+  .jobs-subfile-progress {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-top: 0.6rem;
+  }
+
+  .jobs-subfile-progress__bar {
+    flex: 1;
+    height: 8px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--border-color) 45%, transparent);
+    overflow: hidden;
+    display: flex;
+  }
+
+  .jobs-subfile-progress__seg {
+    height: 100%;
+  }
+
+  .jobs-subfile-progress__seg--completed { background: #16a34a; }
+  .jobs-subfile-progress__seg--processing { background: #2563eb; }
+  .jobs-subfile-progress__seg--failed { background: #dc2626; }
+
+  .jobs-subfile-progress__label {
+    font-size: 0.74rem;
+    color: var(--muted);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
   }
 
   .jobs-link-chip,
@@ -1549,6 +1451,37 @@
       var trigger = event.target.closest('.jobs-open-retry-modal');
       if (!trigger) return;
       openRetryModal(trigger);
+    });
+
+    function loadBulkFiles(details) {
+      if (!details.open) return;
+      var body = details.querySelector('[data-files-body]');
+      if (!body || body.dataset.loaded === '1') return;
+      var url = details.dataset.filesUrl;
+      if (!url) return;
+      body.dataset.loaded = '1';
+      fetch(url, { credentials: 'same-origin' })
+        .then(function (response) {
+          if (!response.ok) throw new Error('HTTP ' + response.status);
+          return response.text();
+        })
+        .then(function (html) {
+          body.innerHTML = html;
+        })
+        .catch(function (err) {
+          body.dataset.loaded = '';
+          body.innerHTML = '<p class="muted">Could not load files: ' + err.message + '</p>';
+        });
+    }
+
+    document.addEventListener('click', function (event) {
+      var details = event.target.closest('details[data-lazy-files]');
+      if (!details) return;
+      // The browser toggles the <details> open state after this click handler
+      // returns, so defer until the toggle has happened.
+      setTimeout(function () {
+        if (details.open) loadBulkFiles(details);
+      }, 0);
     });
   })();
 </script>

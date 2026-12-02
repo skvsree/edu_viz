@@ -487,10 +487,185 @@ def _users_response(
 
 
 JOBS_HISTORY_PAGE_SIZE = 10
+JOBS_ACTIVE_PAGE_SIZE = 10
 JOBS_ACTIVE_STATUSES = {
     BulkAIUploadStatus.PENDING.value,
     BulkAIUploadStatus.PROCESSING.value,
 }
+
+
+def _bulk_file_groups(db: Session, bulk_id) -> tuple[dict, list, bool, list]:
+    """Files + attempts for one bulk upload, grouped per child file.
+
+    Returns (counts, grouped_items, has_active_retry, failed_files).
+    """
+    job_rank = {
+        BulkAIUploadFileStatus.PROCESSING.value: 5,
+        BulkAIUploadFileStatus.FAILED.value: 4,
+        BulkAIUploadFileStatus.PENDING.value: 3,
+        BulkAIUploadFileStatus.STOPPED.value: 2,
+        BulkAIUploadFileStatus.COMPLETED.value: 1,
+    }
+    child_rows = (
+        db.execute(
+            select(BulkAIUploadChildFile)
+            .where(BulkAIUploadChildFile.bulk_upload_id == bulk_id)
+            .order_by(BulkAIUploadChildFile.created_at.asc())
+        )
+        .scalars()
+        .all()
+    )
+    file_rows = (
+        db.execute(
+            select(BulkAIUploadFile)
+            .where(BulkAIUploadFile.bulk_upload_id == bulk_id)
+            .order_by(BulkAIUploadFile.created_at.asc())
+        )
+        .scalars()
+        .all()
+    )
+
+    counts = {"completed": 0, "processing": 0, "failed": 0, "pending": 0, "stopped": 0}
+    grouped_items: list[dict] = []
+    failed_files: list = []
+    has_active_retry = False
+
+    latest_child_attempt_ids = {
+        str(child_row.latest_attempt_id)
+        for child_row in child_rows
+        if getattr(child_row, "latest_attempt_id", None)
+    }
+    file_rows_by_id = {str(file_row.id): file_row for file_row in file_rows}
+
+    child_attempts: dict = {}
+    for file_row in file_rows:
+        if file_row.child_file_id:
+            child_attempts.setdefault(str(file_row.child_file_id), []).append(file_row)
+
+    legacy_attempt_groups: dict = {}
+    for file_row in file_rows:
+        if file_row.child_file_id:
+            continue
+        legacy_key = str(file_row.created_deck_id or file_row.id)
+        legacy_attempt_groups.setdefault(legacy_key, []).append(file_row)
+
+    for child_row in child_rows:
+        attempts = child_attempts.get(str(child_row.id), [])
+        latest_row = None
+        latest_attempt_id = getattr(child_row, "latest_attempt_id", None)
+        if latest_attempt_id is not None:
+            latest_row = file_rows_by_id.get(str(latest_attempt_id))
+        if latest_row is None:
+            relation_latest = getattr(child_row, "latest_attempt", None)
+            if relation_latest is not None and (
+                latest_attempt_id is None
+                or str(getattr(relation_latest, "id", "")) == str(latest_attempt_id)
+            ):
+                latest_row = relation_latest
+        if latest_row is None and attempts:
+            latest_row = max(
+                attempts,
+                key=lambda item: (
+                    item.created_at or datetime.min,
+                    item.started_at or datetime.min,
+                    item.completed_at or datetime.min,
+                ),
+            )
+        if latest_row is None:
+            continue
+        status = (latest_row.status or "").lower()
+        counts[status if status in counts else "pending"] += 1
+        grouped_items.append(
+            {
+                "id": str(child_row.id),
+                "filename": child_row.original_filename,
+                "display_title": (
+                    child_row.display_title
+                    or latest_row.extracted_title
+                    or child_row.original_filename
+                ),
+                "child_file": child_row,
+                "latest_file": latest_row,
+                "jobs": sorted(
+                    attempts,
+                    key=lambda item: (
+                        job_rank.get((item.status or "").lower(), 0),
+                        item.created_at or datetime.min,
+                        item.started_at or datetime.min,
+                        item.completed_at or datetime.min,
+                    ),
+                    reverse=True,
+                ),
+            }
+        )
+
+    for legacy_key, attempts in legacy_attempt_groups.items():
+        latest_row = max(
+            attempts,
+            key=lambda item: (
+                item.created_at or datetime.min,
+                item.started_at or datetime.min,
+                item.completed_at or datetime.min,
+            ),
+        )
+        status = (latest_row.status or "").lower()
+        counts[status if status in counts else "pending"] += 1
+        grouped_items.append(
+            {
+                "id": str(latest_row.id),
+                "filename": latest_row.original_filename,
+                "display_title": latest_row.extracted_title or latest_row.original_filename,
+                "child_file": None,
+                "latest_file": latest_row,
+                "jobs": sorted(
+                    attempts,
+                    key=lambda item: (
+                        job_rank.get((item.status or "").lower(), 0),
+                        item.created_at or datetime.min,
+                        item.started_at or datetime.min,
+                        item.completed_at or datetime.min,
+                    ),
+                    reverse=True,
+                ),
+            }
+        )
+
+    grouped_items = sorted(
+        grouped_items,
+        key=lambda item: (
+            job_rank.get((item["latest_file"].status or "").lower(), 0),
+            item["latest_file"].created_at or datetime.min,
+            item["latest_file"].started_at or datetime.min,
+            item["latest_file"].completed_at or datetime.min,
+        ),
+        reverse=True,
+    )
+
+    for file_row in file_rows:
+        is_latest_child_attempt = (
+            file_row.child_file_id and str(file_row.id) in latest_child_attempt_ids
+        )
+        is_legacy_attempt = not file_row.child_file_id
+        if file_row.status == BulkAIUploadFileStatus.FAILED.value and (
+            is_latest_child_attempt or is_legacy_attempt
+        ):
+            failed_files.append(file_row)
+        if file_row.status in {
+            BulkAIUploadFileStatus.PENDING.value,
+            BulkAIUploadFileStatus.PROCESSING.value,
+        } and (is_latest_child_attempt or is_legacy_attempt):
+            has_active_retry = True
+
+    if not failed_files:
+        processing_rows = [
+            item["latest_file"]
+            for item in grouped_items
+            if item["latest_file"].status == BulkAIUploadFileStatus.PROCESSING.value
+        ]
+        if processing_rows:
+            failed_files = processing_rows
+
+    return counts, grouped_items, has_active_retry, failed_files
 
 
 def _split_jobs_by_tab(jobs: list[Job], bulks: dict) -> tuple[list[Job], list[Job]]:
@@ -522,15 +697,17 @@ def _jobs_response(
     if active_tab not in {"active", "history"}:
         active_tab = "active"
 
-    history_page_raw = request.query_params.get("page", "1")
+    page_raw = request.query_params.get("page", "1")
     try:
-        history_page = max(1, int(history_page_raw))
+        page = max(1, int(page_raw))
     except ValueError:
-        history_page = 1
+        page = 1
+    active_page = page
+    history_page = page
 
     # Get recent jobs with bulk uploads
     jobs = (
-        db.execute(select(Job).order_by(Job.created_at.desc()).limit(200))
+        db.execute(select(Job).order_by(Job.created_at.desc()).limit(50))
         .scalars()
         .all()
     )
@@ -547,7 +724,6 @@ def _jobs_response(
         bulks = {b.id: b for b in bulk_results}
 
     deck_ids = {b.deck_id for b in bulks.values() if getattr(b, "deck_id", None)}
-    bulk_output_decks: dict = {}
     bulk_failed_files: dict = {}
     bulk_file_rows: dict = {}
     bulk_file_counts: dict = {}
@@ -748,8 +924,6 @@ def _jobs_response(
         )
         decks = {d.id: d for d in deck_results}
 
-    bulk_output_decks = bulk_jobs_by_file
-
     for bulk_id, bulk in bulks.items():
         if bulk_id in bulk_failed_files:
             continue
@@ -772,6 +946,17 @@ def _jobs_response(
     # card per upload, not one per Job. Multiple retries of the same
     # bulk collapse into a single card with a "X retries" indicator.
     active_jobs, history_jobs = _split_jobs_by_tab(jobs, bulks)
+    active_total = len(active_jobs)
+    active_total_pages = (
+        (active_total + JOBS_ACTIVE_PAGE_SIZE - 1) // JOBS_ACTIVE_PAGE_SIZE
+        if active_total > 0
+        else 1
+    )
+    active_page = min(active_page, active_total_pages)
+    active_offset = (active_page - 1) * JOBS_ACTIVE_PAGE_SIZE
+    active_jobs_page = active_jobs[
+        active_offset:active_offset + JOBS_ACTIVE_PAGE_SIZE
+    ]
     history_total = len(history_jobs)
     history_total_pages = (
         (history_total + JOBS_HISTORY_PAGE_SIZE - 1) // JOBS_HISTORY_PAGE_SIZE
@@ -802,7 +987,7 @@ def _jobs_response(
 
     active_tab_bulks = []
     seen_active_bulk_ids = set()
-    for j in active_jobs:
+    for j in active_jobs_page:
         if j.reference_id and j.reference_id not in seen_active_bulk_ids:
             seen_active_bulk_ids.add(j.reference_id)
             active_tab_bulks.append(
@@ -839,16 +1024,15 @@ def _jobs_response(
             "history_page": history_page,
             "history_total": history_total,
             "history_total_pages": history_total_pages,
+            "active_page": active_page,
+            "active_total": active_total,
+            "active_total_pages": active_total_pages,
             "history_bulk_ids": history_bulk_ids,
             "active_tab_bulks": active_tab_bulks,
             "history_tab_bulks": history_tab_bulks,
             "bulks": bulks,
             "decks": decks,
-            "bulk_output_decks": bulk_output_decks,
-            "bulk_failed_files": bulk_failed_files,
             "bulk_file_counts": bulk_file_counts,
-            "bulk_has_active_retry": bulk_has_active_retry,
-            "bulk_jobs_by_file": bulk_jobs_by_file,
             "title": "Jobs | edu selviz",
         },
         status_code=status_code,
@@ -1149,6 +1333,45 @@ def jobs_page(
     if tab not in {"active", "history"}:
         tab = "active"
     return _jobs_response(request, user=user, db=db, active_tab=tab)
+
+
+@router.get("/settings/jobs/bulk/{bulk_id}/files", response_class=HTMLResponse)
+def jobs_bulk_files(
+    bulk_id: str,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    """Render one bulk's files/attempts table as an HTML fragment for the popup."""
+    _require_system_admin(user)
+    bulk = db.get(BulkAIUpload, bulk_id)
+    if not bulk:
+        raise HTTPException(status_code=404, detail="Bulk upload not found")
+
+    counts, groups, has_active_retry, failed_files = _bulk_file_groups(db, bulk.id)
+    deck_ids = {bulk.deck_id} if getattr(bulk, "deck_id", None) else set()
+    for item in groups:
+        deck_id = getattr(item["latest_file"], "created_deck_id", None)
+        if deck_id:
+            deck_ids.add(deck_id)
+    decks = {}
+    if deck_ids:
+        deck_rows = db.execute(select(Deck).where(Deck.id.in_(deck_ids))).scalars().all()
+        decks = {d.id: d for d in deck_rows}
+
+    return templates.TemplateResponse(
+        "settings/_jobs_files_table.html",
+        {
+            "request": request,
+            "user": user,
+            "bulk": bulk,
+            "bulk_id": bulk_id,
+            "output_decks": groups,
+            "decks": decks,
+            "bulk_failed_files": failed_files,
+            "bulk_has_active_retry": has_active_retry,
+        },
+    )
 
 
 def _tag_form_context(deck: Deck) -> dict[str, str]:
