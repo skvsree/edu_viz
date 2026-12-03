@@ -1078,6 +1078,7 @@ def resume_bulk_ai_upload(
             bulk.completed_at = None
         total_items = len(target_file_records)
     else:
+        retried_count = 0
         if child_files:
             for child_file in child_files:
                 latest_attempt = child_file.latest_attempt
@@ -1092,6 +1093,7 @@ def resume_bulk_ai_upload(
                     child_file=child_file,
                 )
                 file_records.append(retry_row)
+                retried_count += 1
         else:
             latest_legacy_attempts: dict[str, BulkAIUploadFile] = {}
             for file_record in file_records:
@@ -1122,6 +1124,7 @@ def resume_bulk_ai_upload(
                     child_file=None,
                 )
                 file_records.append(retry_row)
+                retried_count += 1
         bulk.status = BulkAIUploadStatus.PENDING.value
         bulk.is_auto_stop = False
         bulk.error_message = None
@@ -1134,7 +1137,7 @@ def resume_bulk_ai_upload(
         bulk.output_tokens = 0
         bulk.cache_hit_tokens = 0
         bulk.completed_at = None
-        total_items = len(target_file_records)
+        total_items = retried_count
     db.commit()
 
     # Single-file / single-deck retries should NOT spawn a new Job row.
