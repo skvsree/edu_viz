@@ -614,8 +614,6 @@ def get_study_pack_provider(name: str, session_id: str | None = None) -> StudyPa
         return OpencodeStudyPackProvider(session_id=session_id)
     if name == "deepseek":
         return DeepSeekRevisionProvider(session_id=session_id)
-    if name == "codex":
-        return CodexStudyPackProvider()
     raise AIGenerationError(f"Unsupported AI study pack provider: {name}")
 
 
@@ -876,47 +874,43 @@ class OpencodeStudyPackProvider(_UsageAccumulatorMixin):
 
 
 class CodexStudyPackProvider:
-    """Codex CLI provider for study pack generation.
-
-    Uses the local ``codex`` CLI, which authenticates via ChatGPT
-    (``codex login``), so generation reuses the ChatGPT subscription
-    instead of an OpenAI API key. The prompt is passed on stdin (``-")
-    so long chapter text never overflows ARG_MAX.
-    """
+    """Codex CLI provider for study pack generation."""
     name = "codex"
 
     def generate(self, text: str, credential: AICredential | None = None) -> GeneratedStudyPack:
-        return self.generate_from_prompt(_build_prompt(text), credential)
-
-    def generate_text(self, prompt: str, credential: AICredential | None = None) -> str:
         import subprocess
+        import tempfile
+        import os
 
-        instruction = "Return strict JSON only (no markdown, no code fences, no commentary)."
-        full_prompt = f"{instruction}\n\n{prompt}"
+        prompt = _build_prompt(text)
+
+        # Create temp file with prompt
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False) as f:
+            f.write(prompt)
+            prompt_file = f.name
+
         try:
             result = subprocess.run(
-                ["codex", "exec", "-"],
-                input=full_prompt,
+                ["codex", "exec", f"Return JSON only (no explanation): {prompt}"],
+                cwd="/opt/edu_viz",
                 capture_output=True,
                 text=True,
-                timeout=300,
+                timeout=180,
             )
-        except subprocess.TimeoutExpired as exc:
-            raise AIGenerationError("Codex CLI timed out.") from exc
-        except FileNotFoundError as exc:
-            raise AIGenerationError(
-                "Codex CLI not found. Install with: npm install -g @openai/codex"
-            ) from exc
+            output = result.stdout
+            if not output:
+                output = result.stderr
+        except subprocess.TimeoutExpired:
+            raise AIGenerationError("Codex CLI timed out.")
+        except FileNotFoundError:
+            raise AIGenerationError("Codex CLI not found. Install with: npm install -g @openai/codex")
+        finally:
+            os.unlink(prompt_file)
 
-        output = result.stdout or result.stderr
-        if result.returncode != 0:
+        if not output or "error" in output.lower():
             raise AIGenerationError(f"Codex CLI error: {output[:200]}")
-        if not output.strip():
-            raise AIGenerationError("Codex CLI returned no output.")
-        return output
 
-    def generate_from_prompt(self, prompt: str, credential: AICredential | None = None) -> GeneratedStudyPack:
-        return _parse_study_pack_json(self.generate_text(prompt, credential))
+        return _parse_study_pack_json(output)
 
 
 def generate_study_pack(text: str, *, provider_name: str, credential: AICredential) -> GeneratedStudyPack:

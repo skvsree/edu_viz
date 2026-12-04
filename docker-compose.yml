@@ -32,7 +32,6 @@ services:
       - "18000:8000"
     volumes:
       - media_data:/app/app/static/media
-      - /root/.codex:/root/.codex
 
   seaweedfs:
     container_name: edu_viz-seaweedfs-1
