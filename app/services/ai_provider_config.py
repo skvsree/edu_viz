@@ -73,6 +73,12 @@ PROVIDER_OPTIONS: tuple[ProviderOption, ...] = (
         "",
         "Anthropic API key",
     ),
+    ProviderOption(
+        "codex",
+        "Codex CLI (ChatGPT)",
+        "gpt-5.5",
+        "No API key — uses the local `codex` CLI authenticated via ChatGPT",
+    ),
 )
 
 _OPTIONS_BY_NAME = {option.name: option for option in PROVIDER_OPTIONS}

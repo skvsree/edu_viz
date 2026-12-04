@@ -124,6 +124,22 @@ def resolve_ai_credential(db: Session, user: User, provider: str, *, allow_env: 
     if not provider:
         return AIResolution(None, reason="No provider specified.")
 
+    if provider == "codex":
+        # Codex authenticates via the local `codex` CLI (ChatGPT login),
+        # so there is no API key to resolve. Return a synthetic credential
+        # so callers that require a non-None credential proceed to the CLI.
+        return AIResolution(
+            credential=ResolvedAICredential(
+                provider="codex",
+                auth_type="cli",
+                secret="",
+                source="cli",
+            ),
+            source="cli",
+            scope="app",
+            allowed=True,
+        )
+
     env_cred = _env_credential(provider)
     app_cred = _app_credential(provider)
 
