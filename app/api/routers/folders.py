@@ -338,7 +338,7 @@ def list_folder_decks(
 @router.post("/decks/move", status_code=200)
 def move_decks(
     request: MoveDecksRequest,
-    user: User = Depends(current_user),
+    user: User = Depends(bulk_import_or_session_user),
     db: Session = Depends(get_db),
 ):
     """Move multiple decks to a folder. If folder_id is null, move to root."""

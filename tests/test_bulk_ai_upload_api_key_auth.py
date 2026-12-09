@@ -192,6 +192,7 @@ def test_jobs_route_accepts_the_api_key():
         ("GET", "/api/v1/folders/{folder_id}/decks"),
         ("GET", "/api/v1/folders/tree"),
         ("POST", "/api/v1/folders"),
+        ("POST", "/api/v1/decks/move"),
     ],
 )
 def test_folder_routes_an_importer_needs_accept_the_api_key(method, path):
@@ -207,7 +208,6 @@ def test_folder_routes_an_importer_needs_accept_the_api_key(method, path):
         ("PUT", "/api/v1/folders/{folder_id}"),
         ("DELETE", "/api/v1/folders/{folder_id}"),
         ("PUT", "/api/v1/folders/{folder_id}/move"),
-        ("POST", "/api/v1/decks/move"),
     ],
 )
 def test_destructive_folder_routes_stay_session_only(method, path):
