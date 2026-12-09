@@ -193,6 +193,7 @@ def test_jobs_route_accepts_the_api_key():
         ("GET", "/api/v1/folders/tree"),
         ("POST", "/api/v1/folders"),
         ("POST", "/api/v1/decks/move"),
+        ("POST", "/api/v1/decks/delete"),
     ],
 )
 def test_folder_routes_an_importer_needs_accept_the_api_key(method, path):

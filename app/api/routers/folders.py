@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -69,6 +70,10 @@ class FolderBreadcrumb(BaseModel):
 class MoveDecksRequest(BaseModel):
     deck_ids: list[UUID]
     folder_id: UUID | None = None  # None means move to root
+
+
+class DeleteDecksRequest(BaseModel):
+    deck_ids: list[UUID]
 
 
 def _get_folder_tree_path(db: Session, folder_id: UUID) -> list[FolderBreadcrumb]:
@@ -373,6 +378,28 @@ def move_decks(
     db.commit()
 
     return {"success": True, "moved_count": len(request.deck_ids)}
+
+
+@router.post("/decks/delete", status_code=200)
+def delete_decks_bulk(
+    request: DeleteDecksRequest,
+    user: User = Depends(bulk_import_or_session_user),
+    db: Session = Depends(get_db),
+):
+    """Soft-delete multiple decks (JSON, accepts the bulk-import API key)."""
+    if not request.deck_ids:
+        raise HTTPException(status_code=400, detail="No deck IDs provided")
+
+    deleted_count = 0
+    for deck_id in request.deck_ids:
+        deck = db.get(Deck, deck_id)
+        if deck and can_manage_deck(user, deck) and not deck.is_deleted:
+            deck.is_deleted = True
+            deck.deleted_at = datetime.utcnow()
+            deleted_count += 1
+    db.commit()
+
+    return {"success": True, "deleted_count": deleted_count}
 
 
 class FolderMoveRequest(BaseModel):
