@@ -168,6 +168,65 @@ Requires PostgreSQL 15+ running locally.
 
 ---
 
+## Portable SQLite deck import
+
+The API accepts **one SQLite database per deck** at `POST /api/v1/import/sqlite-deck`.
+The endpoint requires the configured `BULK_IMPORT_API_KEY` in the `X-Api-Key`
+header, accepts multipart field `file` and an optional `folder_id` query
+parameter, and limits the SQLite file to 64 MiB. Revision-note text is limited
+to 1,000,000 characters.
+The response includes the deck ID/name, imported card counts, and
+`revision_notes_saved`.
+
+The database schema is:
+
+- `metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)`: required `title` and
+  `grade_no`; optional `chapter_no`, `chapter_title`, `subject`, `description`.
+  Numeric grade/chapter values must be at least 1; title and chapter title are
+  limited to 255 characters.
+- `flashcards(front TEXT NOT NULL, back TEXT NOT NULL, source_label TEXT)`.
+  Front and back must contain non-whitespace text.
+- `mcqs(question TEXT NOT NULL, explanation TEXT NOT NULL, options TEXT NOT
+  NULL, answer_index INTEGER NOT NULL, source_label TEXT)`. `options` is JSON
+  with exactly four non-empty strings; `answer_index` is 0–3.
+- `revision_notes(content TEXT NOT NULL)`: zero or one row. When present, the
+  text is rendered to a PDF and made available from the deck's **Revision
+  Notes** download. Missing notes are allowed.
+
+Generate the database with `scripts/create_deck_sqlite.py`. Example inputs:
+
+`flashcards.json`:
+
+```json
+[{"front":"What is a cell?","back":"The basic unit of life."}]
+```
+
+`mcqs.json`:
+
+```json
+[{"question":"Which is a cell organelle?","explanation":"It contains DNA.","options":["Nucleus","Cell wall","Ribosome","Membrane"],"answer_index":0}]
+```
+
+```bash
+python scripts/create_deck_sqlite.py \\
+  --output biology-chapter-1.db --title "Biology Chapter 1" \\
+  --grade-no 11 --chapter-no 1 --chapter-title "The Living World" \\
+  --subject biology --flashcards flashcards.json --mcqs mcqs.json \\
+  --revision-notes revision-notes.txt
+
+curl -X POST "https://your-domain.example/api/v1/import/sqlite-deck?folder_id=OPTIONAL_FOLDER_UUID" \\
+  -H "X-Api-Key: $BULK_IMPORT_API_KEY" \\
+  -F "file=@biology-chapter-1.db"
+```
+
+Deck titles use the existing bulk-import name normalization. Imports without a
+folder are global; a user-owned folder gives the deck user scope, and an
+organization folder gives it organization scope. Folder IDs must currently
+refer to a folder owned by the system-admin import account. Existing cards are
+never replaced; duplicates are skipped by the shared importer. Re-importing a
+matching deck appends new unique cards and preserves any revision-notes PDF
+already saved on that deck.
+
 ## First login (initial setup)
 
 1. Start the app and open the login page.

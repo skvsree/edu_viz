@@ -58,6 +58,9 @@ class Deck(Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     normalized_name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    revision_notes_storage_key: Mapped[str | None] = mapped_column(
+        String(512), nullable=True
+    )
     # access_level replaces is_global: global=anyone can read, org=org members, user=owner only
     access_level: Mapped[DeckAccessScope] = mapped_column(
         Enum(

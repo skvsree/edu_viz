@@ -3868,15 +3868,13 @@ def ensure_deck_revision_pdf(db: Session, *, deck: Deck, user: User) -> ConceptM
     )
 
 
-def _revision_pdf_response(*, deck: Deck, concept_map: ConceptMap):
+def _revision_pdf_response(*, deck: Deck, storage_key: str):
     """Stream a generated revision notes PDF back to the browser."""
     from fastapi.responses import Response
     from app.services.storage import StorageError, get_storage
 
     try:
-        pdf_bytes, content_type = get_storage().open_bytes(
-            key=concept_map.revision_pdf_storage_key
-        )
+        pdf_bytes, content_type = get_storage().open_bytes(key=storage_key)
     except (StorageError, FileNotFoundError):
         raise HTTPException(status_code=404, detail="Revision notes file not found")
 
@@ -3910,6 +3908,10 @@ def deck_revision_notes_download(
     if not deck or not can_access_deck(user, deck):
         raise HTTPException(status_code=404)
 
+    uploaded_notes_key = getattr(deck, "revision_notes_storage_key", None)
+    if uploaded_notes_key:
+        return _revision_pdf_response(deck=deck, storage_key=uploaded_notes_key)
+
     concept_map = ensure_deck_revision_pdf(db, deck=deck, user=user)
 
     if concept_map.revision_pdf_status != "ready" or not concept_map.revision_pdf_storage_key:
@@ -3919,7 +3921,9 @@ def deck_revision_notes_download(
             content=_revision_notes_error_page(deck, reason),
         )
 
-    return _revision_pdf_response(deck=deck, concept_map=concept_map)
+    return _revision_pdf_response(
+        deck=deck, storage_key=concept_map.revision_pdf_storage_key
+    )
 
 
 def _revision_notes_error_page(deck: Deck, reason: str) -> str:

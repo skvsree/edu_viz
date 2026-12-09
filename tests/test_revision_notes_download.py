@@ -271,6 +271,37 @@ def test_download_route_streams_the_stored_pdf(monkeypatch):
     assert "Revision Notes.pdf" in response.headers["content-disposition"]
 
 
+def test_download_route_prefers_uploaded_deck_pdf(monkeypatch):
+    deck = _deck()
+    user = _user()
+    deck.user_id = user.id
+    deck.revision_notes_storage_key = "sqlite-deck-import/deck/revision-notes.pdf"
+
+    def fail_generation(*args, **kwargs):
+        raise AssertionError("uploaded notes should be returned directly")
+
+    monkeypatch.setattr(pages, "ensure_deck_revision_pdf", fail_generation)
+
+    class Storage:
+        def open_bytes(self, *, key):
+            assert key == deck.revision_notes_storage_key
+            return b"%PDF uploaded notes", "application/pdf"
+
+    import app.services.storage as storage_module
+
+    monkeypatch.setattr(storage_module, "get_storage", lambda: Storage())
+    response = pages.deck_revision_notes_download(
+        make_request(path=f"/decks/{deck.id}/revision-notes.pdf"),
+        deck_id=str(deck.id),
+        user=user,
+        db=FakeDB({str(deck.id): deck, deck.id: deck}),
+    )
+
+    assert response.status_code == 200
+    assert response.body == b"%PDF uploaded notes"
+    assert "attachment" in response.headers["content-disposition"]
+
+
 def test_download_route_explains_a_generation_failure(monkeypatch):
     deck = _deck()
     user = _user()

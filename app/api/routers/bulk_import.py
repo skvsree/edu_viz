@@ -6,13 +6,21 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+import json
+import sqlite3
+import tempfile
+from urllib.parse import quote
+
 from fastapi import File, UploadFile
+from pydantic import ValidationError
 
 from app.api.deps import bulk_import_system_admin, require_bulk_import_api_key
 from app.core.db import get_db
-from app.models import Card, CardState, Deck, Tag, User
+from app.models import Card, CardState, Deck, Folder, Tag, User
+from app.models.deck import DeckAccessScope
 from app.services.access import normalize_deck_name
 from app.services.anki_import import AnkiImportError, AnkiImportService
+from app.services.storage import StorageError, get_storage
 
 router = APIRouter(prefix="/api/v1/import", tags=["bulk-import"])
 
@@ -40,6 +48,8 @@ class BulkImportDeckPayload(BaseModel):
     tags: list[str] = Field(default_factory=list)
     flashcards: list[BulkImportFlashcardItem] = Field(default_factory=list)
     mcqs: list[BulkImportMcqItem] = Field(default_factory=list)
+    chapter_title: str | None = None
+    folder_id: str | None = None
 
 
 class BulkImportDeckResponse(BaseModel):
@@ -49,6 +59,7 @@ class BulkImportDeckResponse(BaseModel):
     flashcards_imported: int
     mcqs_imported: int
     total_cards_imported: int
+    revision_notes_saved: bool = False
 
 
 class BulkImportBatchPayload(BaseModel):
@@ -63,6 +74,15 @@ class BulkImportBatchResponse(BaseModel):
     total_cards_imported: int
 
 
+def _clean_deck_title(value: str) -> str:
+    """Return a human-readable deck title: trimmed and whitespace-collapsed.
+
+    Keeps the original spacing and casing (e.g. "Chapter 10 - Thermal
+    Properties of Matter") so the display name is not slugified.
+    """
+    return " ".join(value.split())[:255]
+
+
 def _deck_name(
     grade_no: int,
     chapter_no: int | None,
@@ -70,7 +90,7 @@ def _deck_name(
     custom_name: str | None = None,
 ) -> str:
     if custom_name:
-        return normalize_deck_name(custom_name)
+        return _clean_deck_title(custom_name)
     if chapter_no is None:
         if subject:
             return f"grade_{grade_no}_{normalize_deck_name(subject)}_full"
@@ -131,13 +151,36 @@ def _system_admin_user(db: Session) -> User:
     return bulk_import_system_admin(db)
 
 
-def _import_chapter_deck(payload: BulkImportDeckPayload, db: Session) -> BulkImportDeckResponse:
+def _import_chapter_deck(
+    payload: BulkImportDeckPayload,
+    db: Session,
+    *,
+    revision_notes_pdf: bytes | None = None,
+) -> BulkImportDeckResponse:
     if not payload.flashcards and not payload.mcqs:
         raise HTTPException(status_code=400, detail="At least one flashcard or MCQ is required")
 
     deck_name = _deck_name(payload.grade_no, payload.chapter_no, payload.subject, payload.name)
     normalized_name = normalize_deck_name(deck_name)
     owner = _system_admin_user(db)
+    target_folder = None
+    if payload.folder_id:
+        try:
+            target_folder = db.get(Folder, payload.folder_id)
+        except (ValueError, TypeError):
+            target_folder = None
+        if target_folder is None or target_folder.user_id != owner.id:
+            raise HTTPException(status_code=404, detail="Folder not found")
+    if target_folder is None:
+        deck_scope = DeckAccessScope.GLOBAL
+        deck_organization_id = None
+    elif target_folder.organization_id is not None:
+        deck_scope = DeckAccessScope.ORG
+        deck_organization_id = target_folder.organization_id
+    else:
+        deck_scope = DeckAccessScope.USER
+        deck_organization_id = None
+
     tag_names = _clean_tag_names(
         payload.grade_no,
         payload.chapter_no,
@@ -148,19 +191,25 @@ def _import_chapter_deck(payload: BulkImportDeckPayload, db: Session) -> BulkImp
     query = select(Deck).where(
         Deck.normalized_name == normalized_name,
         Deck.is_deleted.is_(False),
-        Deck.is_global.is_(True),
+        Deck.access_level == deck_scope,
     )
+    if deck_scope == DeckAccessScope.ORG:
+        query = query.where(Deck.organization_id == deck_organization_id)
+    elif deck_scope == DeckAccessScope.USER:
+        query = query.where(Deck.user_id == owner.id)
 
     deck = db.execute(query).scalars().first()
     created = False
     if deck is None:
         deck = Deck(
             user_id=owner.id,
-            organization_id=None,
+            organization_id=deck_organization_id,
             name=deck_name,
             normalized_name=normalized_name,
             description=(payload.description or "").strip() or None,
-            is_global=True,
+            access_level=deck_scope,
+            is_global=deck_scope == DeckAccessScope.GLOBAL,
+            folder_id=target_folder.id if target_folder else None,
         )
         db.add(deck)
         try:
@@ -171,6 +220,8 @@ def _import_chapter_deck(payload: BulkImportDeckPayload, db: Session) -> BulkImp
         created = True
     elif (payload.description or "").strip():
         deck.description = payload.description.strip()
+    if target_folder is not None:
+        deck.folder_id = target_folder.id
 
     existing_cards = db.execute(select(Card).where(Card.deck_id == deck.id)).scalars().all()
     existing_basic_keys = {
@@ -244,7 +295,36 @@ def _import_chapter_deck(payload: BulkImportDeckPayload, db: Session) -> BulkImp
     db.add_all(new_cards)
     db.flush()
     db.add_all([CardState(card_id=card.id) for card in new_cards])
-    db.commit()
+    notes_key = getattr(deck, "revision_notes_storage_key", None)
+    if revision_notes_pdf is not None and not notes_key:
+        notes_key = f"sqlite-deck-import/{deck.id}/revision-notes.pdf"
+        storage = get_storage()
+        try:
+            storage.save_bytes(
+                key=notes_key,
+                data=revision_notes_pdf,
+                content_type="application/pdf",
+            )
+            deck.revision_notes_storage_key = notes_key
+            db.commit()
+        except StorageError as exc:
+            db.rollback()
+            try:
+                storage.delete_prefix(prefix=notes_key)
+            except Exception:
+                pass
+            raise HTTPException(
+                status_code=503, detail="Could not store revision notes PDF"
+            ) from exc
+        except Exception:
+            db.rollback()
+            try:
+                storage.delete_prefix(prefix=notes_key)
+            except Exception:
+                pass
+            raise
+    else:
+        db.commit()
 
     return BulkImportDeckResponse(
         deck_id=str(deck.id),
@@ -253,6 +333,7 @@ def _import_chapter_deck(payload: BulkImportDeckPayload, db: Session) -> BulkImp
         flashcards_imported=flashcards_imported,
         mcqs_imported=mcqs_imported,
         total_cards_imported=len(new_cards),
+        revision_notes_saved=notes_key is not None,
     )
 
 
@@ -271,6 +352,153 @@ def import_chapter_decks(payload: BulkImportBatchPayload, db: Session = Depends(
         total_mcqs_imported=sum(item.mcqs_imported for item in imported),
         total_cards_imported=sum(item.total_cards_imported for item in imported),
     )
+
+
+_SQLITE_DECK_MAX_BYTES = 64 * 1024 * 1024
+_SQLITE_REVISION_NOTES_MAX_CHARS = 1_000_000
+_SQLITE_DECK_SCHEMA = {
+    "metadata": {"key", "value"},
+    "flashcards": {"front", "back", "source_label"},
+    "mcqs": {"question", "explanation", "options", "answer_index", "source_label"},
+    "revision_notes": {"content"},
+}
+
+
+def _read_sqlite_deck(path: str) -> tuple[dict[str, str], list[dict], list[dict], str | None]:
+    """Read a validated, read-only EduViz SQLite bundle."""
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{quote(path)}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA trusted_schema = OFF")
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        for table, required_columns in _SQLITE_DECK_SCHEMA.items():
+            if table not in tables:
+                raise ValueError
+            columns = {
+                row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')
+            }
+            if not required_columns.issubset(columns):
+                raise ValueError
+
+        metadata_rows = conn.execute("SELECT key, value FROM metadata").fetchall()
+        if any(
+            not isinstance(row["key"], str) or not isinstance(row["value"], str)
+            for row in metadata_rows
+        ):
+            raise ValueError
+        metadata = dict(metadata_rows)
+        title = metadata.get("title", "")
+        if not title.strip() or len(title) > 255 or not metadata.get("grade_no", "").strip():
+            raise ValueError
+        if metadata.get("chapter_title") and len(metadata["chapter_title"]) > 255:
+            raise ValueError
+
+        flashcards = [dict(row) for row in conn.execute(
+            "SELECT front, back, source_label FROM flashcards"
+        )]
+        mcqs = [dict(row) for row in conn.execute(
+            "SELECT question, explanation, options, answer_index, source_label FROM mcqs"
+        )]
+        note_rows = conn.execute("SELECT content FROM revision_notes").fetchall()
+        if len(note_rows) > 1:
+            raise ValueError
+        revision_notes = note_rows[0]["content"] if note_rows else None
+        if revision_notes is not None and (
+            not isinstance(revision_notes, str)
+            or len(revision_notes) > _SQLITE_REVISION_NOTES_MAX_CHARS
+        ):
+            raise ValueError
+        for item in flashcards:
+            if any(
+                not isinstance(item[field], str) or not item[field].strip()
+                for field in ("front", "back")
+            ):
+                raise ValueError
+        for item in mcqs:
+            if (
+                not isinstance(item["question"], str)
+                or not item["question"].strip()
+                or not isinstance(item["answer_index"], int)
+                or not 0 <= item["answer_index"] <= 3
+            ):
+                raise ValueError
+            options = json.loads(item["options"])
+            if (
+                not isinstance(options, list)
+                or len(options) != 4
+                or any(not isinstance(option, str) or not option.strip() for option in options)
+            ):
+                raise ValueError
+            item["options"] = options
+        return metadata, flashcards, mcqs, revision_notes
+    except (sqlite3.Error, ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid EduViz deck database: schema or content is invalid",
+        ) from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@router.post("/sqlite-deck", dependencies=[Depends(require_bulk_import_api_key)])
+async def import_sqlite_deck(
+    file: UploadFile = File(...),
+    folder_id: str | None = None,
+    db: Session = Depends(get_db),
+):
+    """Import one generated EduViz SQLite deck bundle."""
+    if not file.filename or not file.filename.lower().endswith(".db"):
+        raise HTTPException(status_code=400, detail="Upload a .db SQLite file")
+    raw = await file.read(_SQLITE_DECK_MAX_BYTES + 1)
+    if len(raw) > _SQLITE_DECK_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="SQLite file exceeds 64 MiB")
+    with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
+        tmp.write(raw)
+        tmp.flush()
+        metadata, flashcards, mcqs, revision_notes = _read_sqlite_deck(tmp.name)
+
+    try:
+        payload = BulkImportDeckPayload(
+            grade_no=int(metadata["grade_no"]),
+            chapter_no=int(metadata["chapter_no"]) if metadata.get("chapter_no") else None,
+            subject=metadata.get("subject") or None,
+            name=metadata["title"],
+            description=metadata.get("description", ""),
+            chapter_title=metadata.get("chapter_title") or None,
+            folder_id=folder_id,
+            flashcards=flashcards,
+            mcqs=mcqs,
+        )
+    except (ValueError, TypeError, ValidationError) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid EduViz deck database: metadata or content is invalid",
+        ) from exc
+    notes_pdf = None
+    if revision_notes is not None and revision_notes.strip():
+        from app.services.revision_notes import render_uploaded_revision_notes_pdf
+
+        try:
+            notes_pdf = render_uploaded_revision_notes_pdf(
+                revision_notes,
+                deck_name=payload.name or _deck_name(
+                    payload.grade_no, payload.chapter_no, payload.subject
+                ),
+                chapter_title=payload.chapter_title,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500, detail="Revision notes PDF generation failed"
+            ) from exc
+    return _import_chapter_deck(payload, db, revision_notes_pdf=notes_pdf)
 
 
 # =============================================================================

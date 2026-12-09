@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import io
+import json
+import sqlite3
 from datetime import datetime
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, UploadFile
 
 from app.api import deps
 from app.api.routers import bulk_ai_upload, bulk_import
@@ -36,14 +39,22 @@ class RecordingDB:
         existing_deck=None,
         existing_cards=None,
         existing_tags=None,
+        folder=None,
     ):
         self.system_admin = system_admin
         self.existing_deck = existing_deck
         self.existing_cards = existing_cards or []
         self.existing_tags = existing_tags or []
+        self.folder = folder
         self.added = []
         self.flushed = 0
         self.committed = False
+        self.rollbacks = 0
+
+    def get(self, model, key):
+        if model is bulk_import.Folder and self.folder and str(self.folder.id) == str(key):
+            return self.folder
+        return None
 
     def execute(self, stmt):
         text = str(stmt)
@@ -79,7 +90,7 @@ class RecordingDB:
         self.committed = True
 
     def rollback(self):
-        pass
+        self.rollbacks += 1
 
 
 def _system_admin(org_id=None):
@@ -89,6 +100,155 @@ def _system_admin(org_id=None):
         organization_id=org_id,
         created_at=None,
     )
+
+
+def _create_sqlite_deck(path, *, omit_table=None, mcq_options=None):
+    with sqlite3.connect(path) as conn:
+        for statement in (
+            "CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            "CREATE TABLE flashcards (front TEXT NOT NULL, back TEXT NOT NULL, source_label TEXT)",
+            "CREATE TABLE mcqs (question TEXT NOT NULL, explanation TEXT NOT NULL, "
+            "options TEXT NOT NULL, answer_index INTEGER NOT NULL, source_label TEXT)",
+            "CREATE TABLE revision_notes (content TEXT NOT NULL)",
+        ):
+            if omit_table is None or omit_table not in statement:
+                conn.execute(statement)
+        if omit_table != "metadata":
+            conn.executemany(
+                "INSERT INTO metadata VALUES (?, ?)",
+                [("title", "A Deck"), ("grade_no", "6")],
+            )
+        if omit_table != "mcqs":
+            conn.execute(
+                "INSERT INTO mcqs VALUES (?, ?, ?, ?, ?)",
+                ("Question?", "Explanation", json.dumps(mcq_options or ["A", "B", "C", "D"]), 0, None),
+            )
+
+
+def test_sqlite_deck_endpoint_imports_content_folder_and_revision_pdf(tmp_path, monkeypatch):
+    path = tmp_path / "deck.db"
+    _create_sqlite_deck(path)
+    with sqlite3.connect(path) as conn:
+        conn.executemany(
+            "INSERT INTO metadata VALUES (?, ?)",
+            [("chapter_no", "3"), ("chapter_title", "Cells"), ("subject", "biology")],
+        )
+        conn.execute("INSERT INTO flashcards VALUES (?, ?, ?)", ("Front", "Back", "source"))
+        conn.execute("INSERT INTO revision_notes VALUES (?)", ("Cell notes.",))
+
+    organization_id = uuid4()
+    owner = _system_admin(org_id=organization_id)
+    folder = SimpleNamespace(
+        id=uuid4(), user_id=owner.id, organization_id=organization_id
+    )
+    db = RecordingDB(system_admin=owner, folder=folder)
+    stored = {}
+
+    class Storage:
+        def save_bytes(self, *, key, data, content_type=None):
+            stored.update(key=key, data=data, content_type=content_type)
+
+        def delete_prefix(self, *, prefix):
+            return 0
+
+    monkeypatch.setattr(bulk_import, "get_storage", lambda: Storage())
+    upload = UploadFile(filename="deck.db", file=io.BytesIO(path.read_bytes()))
+    response = asyncio.run(
+        bulk_import.import_sqlite_deck(
+            file=upload, folder_id=str(folder.id), db=db
+        )
+    )
+
+    imported_deck = next(item for item in db.added if isinstance(item, bulk_import.Deck))
+    imported_cards = [item for item in db.added if isinstance(item, bulk_import.Card)]
+    assert response.created is True
+    assert response.flashcards_imported == 1
+    assert response.mcqs_imported == 1
+    assert response.revision_notes_saved is True
+    assert imported_deck.folder_id == folder.id
+    assert imported_deck.access_level == bulk_import.DeckAccessScope.ORG
+    assert imported_deck.organization_id == organization_id
+    assert imported_deck.revision_notes_storage_key == stored["key"]
+    assert len(imported_cards) == 2
+    assert stored["data"].startswith(b"%PDF-")
+
+
+def test_sqlite_deck_reader_accepts_builder_schema(tmp_path):
+    path = tmp_path / "deck.db"
+    _create_sqlite_deck(path)
+
+    metadata, flashcards, mcqs, notes = bulk_import._read_sqlite_deck(str(path))
+
+    assert metadata["title"] == "A Deck"
+    assert flashcards == []
+    assert mcqs[0]["options"] == ["A", "B", "C", "D"]
+    assert notes is None
+
+
+@pytest.mark.parametrize("omit_table", ["metadata", "flashcards", "mcqs", "revision_notes"])
+def test_sqlite_deck_reader_rejects_missing_tables_with_stable_error(tmp_path, omit_table):
+    path = tmp_path / "deck.db"
+    _create_sqlite_deck(path, omit_table=omit_table)
+
+    with pytest.raises(HTTPException) as exc:
+        bulk_import._read_sqlite_deck(str(path))
+
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "Invalid EduViz deck database: schema or content is invalid"
+
+
+def test_sqlite_deck_reader_rejects_invalid_mcq_options(tmp_path):
+    path = tmp_path / "deck.db"
+    _create_sqlite_deck(path, mcq_options=["A", "", "C", "D"])
+
+    with pytest.raises(HTTPException) as exc:
+        bulk_import._read_sqlite_deck(str(path))
+
+    assert exc.value.status_code == 400
+    assert "schema or content is invalid" in exc.value.detail
+
+
+@pytest.mark.parametrize(
+    ("statement", "values"),
+    [
+        ("UPDATE metadata SET value = ? WHERE key = 'title'", ("x" * 256,)),
+        ("UPDATE mcqs SET answer_index = ?", (4,)),
+    ],
+)
+def test_sqlite_deck_reader_rejects_out_of_contract_values(tmp_path, statement, values):
+    path = tmp_path / "deck.db"
+    _create_sqlite_deck(path)
+    with sqlite3.connect(path) as conn:
+        conn.execute(statement, values)
+
+    with pytest.raises(HTTPException) as exc:
+        bulk_import._read_sqlite_deck(str(path))
+
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "Invalid EduViz deck database: schema or content is invalid"
+
+
+def test_sqlite_deck_reader_rejects_empty_flashcard_text(tmp_path):
+    path = tmp_path / "deck.db"
+    _create_sqlite_deck(path)
+    with sqlite3.connect(path) as conn:
+        conn.execute("INSERT INTO flashcards VALUES (?, ?, ?)", ("  ", "back", None))
+
+    with pytest.raises(HTTPException) as exc:
+        bulk_import._read_sqlite_deck(str(path))
+
+    assert exc.value.status_code == 400
+
+
+def test_sqlite_deck_reader_does_not_expose_sqlite_errors(tmp_path):
+    path = tmp_path / "broken.db"
+    path.write_bytes(b"not sqlite")
+
+    with pytest.raises(HTTPException) as exc:
+        bulk_import._read_sqlite_deck(str(path))
+
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "Invalid EduViz deck database: schema or content is invalid"
 
 
 def test_bulk_import_api_key_rejects_when_env_missing(monkeypatch):
@@ -158,6 +318,140 @@ def test_bulk_import_creates_global_chapter_science_deck_and_cards_with_default_
     }
 
 
+@pytest.mark.parametrize(
+    ("folder_org_id", "expected_scope"),
+    [
+        (None, bulk_import.DeckAccessScope.USER),
+        (uuid4(), bulk_import.DeckAccessScope.ORG),
+    ],
+)
+def test_bulk_import_inherits_folder_access(folder_org_id, expected_scope):
+    owner = _system_admin(org_id=folder_org_id)
+    folder = SimpleNamespace(
+        id=uuid4(), user_id=owner.id, organization_id=folder_org_id
+    )
+    db = RecordingDB(system_admin=owner, folder=folder)
+    payload = bulk_import.BulkImportDeckPayload(
+        grade_no=6,
+        chapter_no=3,
+        folder_id=str(folder.id),
+        flashcards=[bulk_import.BulkImportFlashcardItem(front="Q1", back="A1")],
+    )
+
+    bulk_import.import_chapter_deck(payload, db=db)
+
+    imported = next(item for item in db.added if isinstance(item, bulk_import.Deck))
+    assert imported.folder_id == folder.id
+    assert imported.access_level == expected_scope
+    assert imported.organization_id == folder_org_id
+    assert imported.is_global is False
+
+
+def test_uploaded_revision_notes_render_to_pdf():
+    from app.services.revision_notes import render_uploaded_revision_notes_pdf
+
+    pdf = render_uploaded_revision_notes_pdf(
+        "First line & detail.\n\nSecond paragraph.",
+        deck_name="Biology",
+        chapter_title="Cells",
+    )
+
+    assert pdf.startswith(b"%PDF-")
+    assert len(pdf) > 100
+
+
+def test_uploaded_revision_notes_markdown_renders_as_formatting():
+    from pypdf import PdfReader
+
+    from app.services.revision_notes import render_uploaded_revision_notes_pdf
+
+    pdf = render_uploaded_revision_notes_pdf(
+        (
+            "# Chapter 6\n\n"
+            "## Human Reproduction\n"
+            "- The male reproductive system includes testes.\n"
+            "- Sperms form in **seminiferous tubules**.\n\n"
+            "## Menstrual Cycle\n"
+            "1. Menstrual phase\n"
+            "2. Follicular phase\n\n"
+            "Final sentence with *emphasis* and a [link](https://example.com)."
+        ),
+        deck_name="Biology",
+        chapter_title="Human Reproduction",
+    )
+
+    text = "\n".join(
+        (page.extract_text() or "") for page in PdfReader(io.BytesIO(pdf)).pages
+    )
+
+    # Markdown markers must be converted to real formatting, not printed.
+    for marker in ("**", "## ", "# ", "- ", "1. ", "[link]", "*emphasis*"):
+        assert marker not in text
+    # Real content survives the conversion.
+    assert "Human Reproduction" in text
+    assert "seminiferous tubules" in text
+    assert "Menstrual phase" in text
+    assert "Final sentence" in text
+
+
+def test_bulk_import_persists_revision_notes_pdf_with_deck(monkeypatch):
+    owner = _system_admin()
+    db = RecordingDB(system_admin=owner)
+    saved = {}
+
+    class Storage:
+        def save_bytes(self, *, key, data, content_type=None):
+            saved.update(key=key, data=data, content_type=content_type)
+
+        def delete_prefix(self, *, prefix):
+            return 1
+
+    monkeypatch.setattr(bulk_import, "get_storage", lambda: Storage())
+    payload = bulk_import.BulkImportDeckPayload(
+        grade_no=6,
+        chapter_no=3,
+        flashcards=[bulk_import.BulkImportFlashcardItem(front="Q1", back="A1")],
+    )
+
+    response = bulk_import._import_chapter_deck(
+        payload, db, revision_notes_pdf=b"%PDF-1.4 notes"
+    )
+
+    deck = next(item for item in db.added if isinstance(item, bulk_import.Deck))
+    assert response.revision_notes_saved is True
+    assert deck.revision_notes_storage_key == saved["key"]
+    assert saved["data"] == b"%PDF-1.4 notes"
+    assert saved["content_type"] == "application/pdf"
+
+
+def test_bulk_import_rolls_back_if_revision_notes_storage_fails(monkeypatch):
+    owner = _system_admin()
+    db = RecordingDB(system_admin=owner)
+
+    class Storage:
+        def save_bytes(self, **kwargs):
+            raise StorageError("storage unavailable")
+
+        def delete_prefix(self, **kwargs):
+            return 0
+
+    monkeypatch.setattr(bulk_import, "get_storage", lambda: Storage())
+    payload = bulk_import.BulkImportDeckPayload(
+        grade_no=6,
+        chapter_no=3,
+        flashcards=[bulk_import.BulkImportFlashcardItem(front="Q1", back="A1")],
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        bulk_import._import_chapter_deck(
+            payload, db, revision_notes_pdf=b"%PDF-1.4 notes"
+        )
+
+    assert exc.value.status_code == 503
+    assert db.rollbacks == 1
+    assert db.committed is False
+
+
 def test_bulk_import_creates_full_grade_science_deck_name():
     db = RecordingDB(system_admin=_system_admin(org_id=uuid4()))
     payload = bulk_import.BulkImportDeckPayload(
@@ -205,6 +499,39 @@ def test_bulk_import_creates_subject_full_deck_name():
         "biology",
         "full_book",
     }
+
+
+def test_bulk_import_custom_title_keeps_spaces_and_casing():
+    db = RecordingDB(system_admin=_system_admin(org_id=uuid4()))
+    payload = bulk_import.BulkImportDeckPayload(
+        grade_no=11,
+        chapter_no=10,
+        name="Chapter 10 - Thermal Properties of Matter",
+        flashcards=[bulk_import.BulkImportFlashcardItem(front="Q1", back="A1")],
+    )
+
+    response = bulk_import.import_chapter_deck(payload, db=db)
+
+    assert response.deck_name == "Chapter 10 - Thermal Properties of Matter"
+    created_deck = next(
+        item for item in db.added if isinstance(item, bulk_import.Deck)
+    )
+    assert created_deck.name == "Chapter 10 - Thermal Properties of Matter"
+    assert created_deck.normalized_name == "chapter10thermalpropertiesofmatter"
+
+
+def test_bulk_import_custom_title_collapses_whitespace():
+    db = RecordingDB(system_admin=_system_admin(org_id=uuid4()))
+    payload = bulk_import.BulkImportDeckPayload(
+        grade_no=6,
+        chapter_no=None,
+        name="   Chapter 01  -  The   Address   ",
+        flashcards=[bulk_import.BulkImportFlashcardItem(front="Q1", back="A1")],
+    )
+
+    response = bulk_import.import_chapter_deck(payload, db=db)
+
+    assert response.deck_name == "Chapter 01 - The Address"
 
 
 def test_bulk_import_skips_duplicate_cards_on_rerun():

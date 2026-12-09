@@ -20,12 +20,14 @@ storage backend under ``bulk_uploads/{bulk_id}/revision_notes/{child}.pdf``.
 """
 from __future__ import annotations
 
+import html
 import io
 import logging
 import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
+from html.parser import HTMLParser
 from typing import Optional
 
 from sqlalchemy.orm import Session
@@ -1360,6 +1362,281 @@ def render_revision_pdf(doc: RevisionDoc, deck_name: str) -> tuple[bytes, int]:
     except Exception:  # pragma: no cover
         page_count = 0
     return buf.getvalue(), page_count
+
+
+# ---------------------------------------------------------------------------
+# Markdown -> ReportLab flowables (uploaded SQLite revision-notes content)
+# ---------------------------------------------------------------------------
+# The ``revision_notes.content`` column carries Markdown. Python-Markdown
+# converts it to HTML, then this small stdlib HTML walker maps block and
+# inline tags onto the low-ink palette flowables so headings, bold/italic,
+# lists and code render as real formatting rather than raw #/**/- markers.
+_MD_HEADING_STYLES = {
+    "h1": P.H1,
+    "h2": P.H2,
+    "h3": P.H3,
+    "h4": P.H3,
+    "h5": P.H3,
+    "h6": P.H3,
+}
+
+_MD_INLINE_TAGS = {
+    "strong": ("<b>", "</b>"),
+    "b": ("<b>", "</b>"),
+    "em": ("<i>", "</i>"),
+    "i": ("<i>", "</i>"),
+    "u": ("<u>", "</u>"),
+    "strike": ("<strike>", "</strike>"),
+    "del": ("<strike>", "</strike>"),
+    "s": ("<strike>", "</strike>"),
+    "sup": ("<super>", "</super>"),
+    "sub": ("<sub>", "</sub>"),
+    "code": ('<font face="Courier">', "</font>"),
+}
+
+
+class _MarkdownNode:
+    __slots__ = ("tag", "attrs", "children")
+
+    def __init__(self, tag: str, attrs: dict):
+        self.tag = tag
+        self.attrs = attrs
+        self.children: list = []
+
+
+class _MarkdownTreeBuilder(HTMLParser):
+    """Build a minimal element tree from Python-Markdown's HTML output."""
+
+    _VOID_TAGS = {"br", "hr", "img"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.root = _MarkdownNode("root", {})
+        self._stack: list[_MarkdownNode] = [self.root]
+
+    def handle_starttag(self, tag, attrs) -> None:
+        node = _MarkdownNode(tag, dict(attrs))
+        self._stack[-1].children.append(node)
+        if tag not in self._VOID_TAGS:
+            self._stack.append(node)
+
+    def handle_endtag(self, tag) -> None:
+        for i in range(len(self._stack) - 1, 0, -1):
+            if self._stack[i].tag == tag:
+                del self._stack[i:]
+                break
+
+    def handle_data(self, data) -> None:
+        self._stack[-1].children.append(data)
+
+
+def _md_text(node: _MarkdownNode) -> str:
+    """Concatenate all text inside ``node`` (used for <pre> code blocks)."""
+    out: list[str] = []
+    for child in node.children:
+        if isinstance(child, str):
+            out.append(child)
+        else:
+            out.append(_md_text(child))
+    return "".join(out)
+
+
+def _md_inline_parts_xml(parts: list) -> str:
+    """Render inline nodes/text as ReportLab Paragraph XML markup."""
+    out: list[str] = []
+    for child in parts:
+        if isinstance(child, str):
+            out.append(html.escape(child, quote=False))
+        else:
+            out.append(_md_inline_xml(child))
+    return "".join(out)
+
+
+def _md_children_xml(node: _MarkdownNode) -> str:
+    """Render the inline children of a block node as Paragraph XML."""
+    return _md_inline_parts_xml(node.children)
+
+
+def _md_inline_xml(node: _MarkdownNode) -> str:
+    """Render a single inline element as ReportLab Paragraph XML."""
+    tag = node.tag
+    if tag == "br":
+        return "<br/>"
+    if tag == "a":
+        inner = _md_children_xml(node)
+        href = (node.attrs.get("href") or "").strip()
+        if href:
+            return f'<a href="{html.escape(href, quote=True)}">{inner}</a>'
+        return inner
+    open_tag, close_tag = _MD_INLINE_TAGS.get(tag, (None, None))
+    if open_tag is None:
+        return _md_children_xml(node)
+    return f"{open_tag}{_md_children_xml(node)}{close_tag}"
+
+
+def _md_render_list(node: _MarkdownNode, *, ordered: bool):
+    from reportlab.platypus import ListFlowable, Spacer
+
+    items = []
+    for child in node.children:
+        if isinstance(child, _MarkdownNode) and child.tag == "li":
+            items.append(_md_render_list_item(child, ordered=ordered))
+    if not items:
+        return Spacer(1, 1)
+    if ordered:
+        return ListFlowable(items, bulletType="1", leftIndent=14, bulletFontSize=9)
+    return ListFlowable(items, bulletType="bullet", leftIndent=10, bulletFontSize=9)
+
+
+def _md_render_list_item(node: _MarkdownNode, *, ordered: bool):
+    from reportlab.platypus import ListItem, Paragraph, Spacer
+
+    inline_parts: list = []
+    nested: list = []
+    for child in node.children:
+        if isinstance(child, _MarkdownNode) and child.tag in ("ul", "ol"):
+            nested.append(child)
+        else:
+            inline_parts.append(child)
+
+    flowables: list = []
+    text = _md_inline_parts_xml(inline_parts).strip()
+    if text:
+        flowables.append(Paragraph(text, P.BULLET))
+    for sub in nested:
+        flowables.append(_md_render_list(sub, ordered=(sub.tag == "ol")))
+    if not flowables:
+        flowables.append(Spacer(1, 1))
+    if ordered:
+        return ListItem(flowables, leftIndent=6)
+    return ListItem(flowables, leftIndent=6, value="\u2022")
+
+
+def _md_render_blockquote(node: _MarkdownNode) -> list:
+    from reportlab.platypus import Table, TableStyle
+
+    inner = _md_render_children(node.children)
+    if not inner:
+        return []
+    cell = Table([[inner]], colWidths=[P.BODY_WIDTH])
+    cell.setStyle(
+        TableStyle(
+            [
+                ("BOX", (0, 0), (-1, -1), 0.4, P.SOFT_RULE),
+                ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ]
+        )
+    )
+    return [cell]
+
+
+def _md_render_pre(node: _MarkdownNode):
+    from reportlab.platypus import Preformatted
+
+    code_style = P.ParagraphStyle(
+        "md_code",
+        parent=P.BODY,
+        fontName="Courier",
+        fontSize=8.5,
+        leading=11,
+        leftIndent=6,
+        rightIndent=6,
+        alignment=0,
+        spaceAfter=4,
+    )
+    return Preformatted(_md_text(node), code_style)
+
+
+def _md_render_block(node: _MarkdownNode) -> list:
+    from reportlab.platypus import Paragraph
+
+    tag = node.tag
+    if tag == "p":
+        text = _md_children_xml(node).strip()
+        return [Paragraph(text, P.BODY)] if text else []
+    if tag in _MD_HEADING_STYLES:
+        text = _md_children_xml(node).strip()
+        return [Paragraph(text, _MD_HEADING_STYLES[tag])] if text else []
+    if tag == "ul":
+        return [_md_render_list(node, ordered=False)]
+    if tag == "ol":
+        return [_md_render_list(node, ordered=True)]
+    if tag == "blockquote":
+        return _md_render_blockquote(node)
+    if tag == "pre":
+        return [_md_render_pre(node)]
+    if tag == "hr":
+        return [P.section_rule()]
+    # Unknown block tag: render any nested blocks/text inside it.
+    return _md_render_children(node.children)
+
+
+def _md_render_children(nodes: list) -> list:
+    from reportlab.platypus import Paragraph
+
+    out: list = []
+    for child in nodes:
+        if isinstance(child, str):
+            text = child.strip()
+            if text:
+                out.append(Paragraph(html.escape(text, quote=False), P.BODY))
+            continue
+        out.extend(_md_render_block(child))
+    return out
+
+
+def _markdown_flowables(content: str) -> list:
+    """Convert Markdown text into ReportLab flowables."""
+    import markdown
+
+    if not content or not content.strip():
+        return []
+    html_body = markdown.markdown(
+        content,
+        extensions=["sane_lists", "fenced_code"],
+    )
+    builder = _MarkdownTreeBuilder()
+    builder.feed(html_body)
+    builder.close()
+    return _md_render_children(builder.root.children)
+
+
+def render_uploaded_revision_notes_pdf(
+    content: str, *, deck_name: str, chapter_title: str | None = None
+) -> bytes:
+    """Render user-supplied SQLite revision notes as a downloadable PDF.
+
+    The ``content`` column carries Markdown (headings, bold/italic, bullet
+    and numbered lists, paragraphs). It is converted with Python-Markdown
+    and mapped onto the low-ink palette so the PDF shows real formatting
+    instead of raw ``#`` / ``**`` / ``-`` markers.
+    """
+    from reportlab.lib.units import cm
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
+
+    buf = io.BytesIO()
+    title = chapter_title or deck_name
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=P.PAGESIZE,
+        leftMargin=P.MARGIN_L,
+        rightMargin=P.MARGIN_R,
+        topMargin=P.MARGIN_T,
+        bottomMargin=P.MARGIN_B,
+        title=f"{title} Revision Notes - {deck_name}",
+        author="EduViz",
+    )
+    story = [
+        Paragraph(html.escape(title), P.H1),
+        Paragraph(html.escape(deck_name), P.SMALL_MUTED),
+        Spacer(1, 0.4 * cm),
+    ]
+    story.extend(_markdown_flowables(content))
+    doc.build(story)
+    return buf.getvalue()
 
 
 def _section_lines(
