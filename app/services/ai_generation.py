@@ -612,8 +612,8 @@ def get_study_pack_provider(name: str, session_id: str | None = None) -> StudyPa
         return ClaudeStudyPackProvider()
     if name == "opencode":
         return OpencodeStudyPackProvider(session_id=session_id)
-    if name == "deepseek":
-        return DeepSeekRevisionProvider(session_id=session_id)
+    if name in ("deepseek", "sarvam"):
+        return DeepSeekRevisionProvider(session_id=session_id, provider_name=name)
     raise AIGenerationError(f"Unsupported AI study pack provider: {name}")
 
 
@@ -626,7 +626,7 @@ class DeepSeekRevisionProvider(_UsageAccumulatorMixin):
     """
     name = "deepseek"
 
-    def __init__(self, session_id: str | None = None) -> None:
+    def __init__(self, session_id: str | None = None, provider_name: str = "deepseek") -> None:
         from app.core.config import settings
         self.api_endpoint = (
             (settings.ai_endpoint or "").strip()
@@ -637,6 +637,7 @@ class DeepSeekRevisionProvider(_UsageAccumulatorMixin):
         self.model = effective_model()
         self.max_tokens = settings.revision_notes_max_tokens
         self.reasoning_effort = getattr(settings, "ai_reasoning_effort", "") or ""
+        self.provider_name = provider_name
         self._init_usage()
         # Stick to one session per provider instance so every call of the
         # same job/conversation reuses the same OpenCode routing bucket.
@@ -694,7 +695,7 @@ class DeepSeekRevisionProvider(_UsageAccumulatorMixin):
 
         choice = choices[0] or {}
         _raise_if_truncated("DeepSeek", choice)
-        self._record_usage("deepseek", model, data)
+        self._record_usage(self.provider_name, model, data)
 
         message = choice.get("message", {})
         # DeepSeek v4 Pro is a reasoning model — it returns

@@ -75,10 +75,23 @@ def extract_text_from_pdf(path: Path) -> str:
             text = page.extract_text()
             if text:
                 parts.append(text)
-        return "\n".join(parts)
+        if parts:
+            return "\n".join(parts)
     except Exception as exc:  # noqa: BLE001 - surface a clean message below
-        print(f"! failed to extract text from {path}: {exc}", file=sys.stderr)
-        return ""
+        print(f"! pypdf failed for {path}: {exc}", file=sys.stderr)
+    try:
+        import pymupdf
+        doc = pymupdf.open(str(path))
+        parts = []
+        for page in doc:
+            text = page.get_text()
+            if text:
+                parts.append(text)
+        if parts:
+            return "\n".join(parts)
+    except Exception as exc:
+        print(f"! pymupdf failed for {path}: {exc}", file=sys.stderr)
+    return ""
 
 
 def split_text_for_ai_upload(text: str, *, max_chars: int, overlap_chars: int) -> list[str]:

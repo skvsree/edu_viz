@@ -777,6 +777,59 @@ def export_anki_mcqs(deck_id: str, user: User = Depends(current_user), db: Sessi
     )
 
 
+@router.get("/decks/{deck_id}/export-db")
+def export_deck_db(
+    deck_id: str,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    """Export a deck as a portable SQLite .db file containing metadata, flashcards,
+    MCQs, and revision notes. Mirrors the schema produced by create_deck_sqlite.py."""
+    deck = db.get(Deck, deck_id)
+    if not deck or not can_access_deck(user, deck):
+        raise HTTPException(status_code=404)
+    cards = db.execute(
+        select(Card)
+        .where(Card.deck_id == deck.id)
+        .order_by(Card.created_at.asc())
+    ).scalars().all()
+    db_path = Path(tempfile.mkdtemp()) / f"{deck.name.lower().replace(' ', '_')}.db"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.executescript("""
+            CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE flashcards (front TEXT NOT NULL, back TEXT NOT NULL, source_label TEXT);
+            CREATE TABLE mcqs (question TEXT NOT NULL, explanation TEXT NOT NULL,
+                options TEXT NOT NULL, answer_index INTEGER NOT NULL, source_label TEXT);
+            CREATE TABLE revision_notes (content TEXT NOT NULL);
+        """)
+        metadata = {
+            "title": deck.name,
+            "grade_no": "",
+            "chapter_no": "",
+            "chapter_title": "",
+            "subject": "",
+            "description": deck.description or "",
+        }
+        conn.executemany("INSERT INTO metadata VALUES (?, ?)", metadata.items())
+        for card in cards:
+            if card.card_type == "basic":
+                conn.execute(
+                    "INSERT INTO flashcards VALUES (?, ?, ?)",
+                    (card.front or "", card.back or "", card.source_label or ""),
+                )
+            elif card.card_type == "mcq":
+                options = json.dumps(card.mcq_options or [])
+                conn.execute(
+                    "INSERT INTO mcqs VALUES (?, ?, ?, ?, ?)",
+                    (card.front or "", card.back or "", options, card.mcq_answer_index or 0, card.source_label or ""),
+                )
+    return Response(
+        content=db_path.read_bytes(),
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="{db_path.name}"'},
+    )
+
+
 @router.get("/decks/{deck_id}/flashcards/{card_id}/edit", response_class=HTMLResponse)
 def edit_flashcard_page(
     deck_id: str,
