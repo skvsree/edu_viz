@@ -1,0 +1,138 @@
+{# Generic Edu-Viz infographic template (subject-agnostic).
+   Expected context:
+     lang, title, heading, subtitle, source_note
+     sections: list of {
+       badge, title, summary, source,
+       blocks: list of block objects
+     }
+   Supported block.type values:
+     paragraph {text}
+     list {items: [string | {text}]}
+     highlight {title, text}
+     poem {lines: [string] | text}
+     riddle {title, text, answer}
+     table {headers: [string], rows: [[string]]}
+     html {html}
+   Content fields are treated as trusted HTML so inline <strong>/<em> work.
+#}
+<!DOCTYPE html>
+<html lang="{{ lang|default('en') }}">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{{ title|default(heading|default('Edu-Viz Infographic')) }}</title>
+<link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Next:wght@400;700&display=swap" rel="stylesheet">
+<style>
+  :root{--bg:#fdfbf7;--card:#ffffff;--ink:#1a1a1a;--accent:#2d6a4f;--accent2:#e76f51;--muted:#6c757d;}
+  *{box-sizing:border-box}
+  body{font-family:'Atkinson Hyperlegible Next',system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--ink);line-height:1.6;margin:0;padding:1rem}
+  h1{font-size:1.6rem;margin-bottom:.25rem}
+  .subtitle{color:var(--muted);font-size:.95rem;margin-bottom:1.25rem}
+  .grid{display:grid;grid-template-columns:1fr;gap:1rem}
+  @media(min-width:720px){.grid{grid-template-columns:1fr 1fr;gap:1.25rem}}
+  .card{background:var(--card);border-radius:.5rem;padding:1rem;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+  .card h2{font-size:1.15rem;margin:0 0 .5rem;color:var(--accent)}
+  .card h3{font-size:1rem;margin:.75rem 0 .25rem;color:var(--accent2)}
+  ul{padding-left:1.2rem}
+  li{margin:.35rem 0}
+  .badge{display:inline-block;background:var(--accent);color:#fff;padding:.15rem .5rem;border-radius:.25rem;font-size:.8rem;margin-bottom:.5rem}
+  .highlight{background:#eef7f4;padding:.6rem .8rem;border-left:4px solid var(--accent);border-radius:.25rem;margin:.5rem 0}
+  .poem{font-style:italic;background:#f4f1ea;padding:.8rem;border-radius:.25rem;margin:.5rem 0}
+  .riddle{background:#fff8f0;padding:.6rem .8rem;border-radius:.25rem;margin:.4rem 0}
+  .source{font-size:.85rem;color:var(--muted);margin-top:.25rem}
+  .nav{display:flex;gap:.5rem;flex-wrap:wrap;margin-bottom:1rem}
+  .nav button{background:var(--card);border:1px solid #ccc;padding:.4rem .7rem;border-radius:.25rem;cursor:pointer;font-family:inherit}
+  .nav button.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+  .hidden{display:none}
+  table{width:100%;border-collapse:collapse;margin:.5rem 0}
+  th,td{text-align:left;padding:.35rem .45rem;border-bottom:1px solid #e5e7eb;vertical-align:top}
+  th{color:var(--accent)}
+  @media print{.nav{display:none}.card{break-inside:avoid;box-shadow:none;border:1px solid #ddd}}
+</style>
+</head>
+<body>
+<h1>{{ heading|default(title|default('Edu-Viz Infographic'))|safe }}</h1>
+{% if subtitle %}<p class="subtitle">{{ subtitle|safe }}</p>{% endif %}
+
+{% if sections and sections|length > 1 %}
+<div class="nav" role="tablist" aria-label="Sections">
+  {% for section in sections %}
+    <button type="button" class="{% if loop.first %}active{% endif %}" role="tab" aria-selected="{{ 'true' if loop.first else 'false' }}" onclick="show({{ loop.index0 }})">{{ section.nav_label|default(section.title|default('Section ' ~ loop.index))|safe }}</button>
+  {% endfor %}
+</div>
+{% endif %}
+
+<div class="grid">
+  {% for section in sections|default([]) %}
+  <div class="card" id="sec{{ loop.index0 }}" role="tabpanel">
+    <span class="badge">{{ section.badge|default('Section ' ~ loop.index)|safe }}</span>
+    <h2>{{ section.title|default('')|safe }}</h2>
+    {% if section.summary %}<p>{{ section.summary|safe }}</p>{% endif %}
+
+    {% for block in section.blocks|default([]) %}
+      {% if block.type == 'paragraph' %}
+        <p>{{ block.text|default('')|safe }}</p>
+      {% elif block.type == 'list' %}
+        <ul>
+          {% for item in block.get('items', []) %}
+            <li>{% if item is mapping %}{{ item.text|default('')|safe }}{% else %}{{ item|safe }}{% endif %}</li>
+          {% endfor %}
+        </ul>
+      {% elif block.type == 'highlight' %}
+        <div class="highlight">
+          {% if block.title %}<strong>{{ block.title|safe }}</strong>{% endif %}
+          {% if block.title and block.text %} {% endif %}
+          {{ block.text|default('')|safe }}
+        </div>
+      {% elif block.type == 'poem' %}
+        <div class="poem">
+          {% if block.lines is defined %}
+            {% for line in block.lines %}{{ line|safe }}{% if not loop.last %}<br>{% endif %}{% endfor %}
+          {% else %}
+            {{ block.text|default('')|safe }}
+          {% endif %}
+        </div>
+      {% elif block.type == 'riddle' %}
+        <div class="riddle">
+          {% if block.title %}<strong>{{ block.title|safe }}</strong>{% endif %}
+          {% if block.title and block.text %} {% endif %}
+          {{ block.text|default('')|safe }}
+          {% if block.answer %}<br><em>Answer: {{ block.answer|safe }}</em>{% endif %}
+        </div>
+      {% elif block.type == 'table' %}
+        <table>
+          {% if block.headers %}
+          <thead><tr>{% for h in block.headers %}<th>{{ h|safe }}</th>{% endfor %}</tr></thead>
+          {% endif %}
+          <tbody>
+            {% for row in block.rows|default([]) %}
+            <tr>{% for cell in row %}<td>{{ cell|safe }}</td>{% endfor %}</tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      {% elif block.type == 'html' %}
+        {{ block.html|default('')|safe }}
+      {% endif %}
+    {% endfor %}
+
+    {% if section.source %}<p class="source">{{ section.source|safe }}</p>{% endif %}
+  </div>
+  {% endfor %}
+</div>
+
+{% if source_note %}<p class="source">{{ source_note|safe }}</p>{% endif %}
+
+<script>
+function show(i){
+  var cards = document.querySelectorAll('.grid > .card');
+  cards.forEach(function(c, idx){ c.style.display = idx === i ? 'block' : 'none'; });
+  var buttons = document.querySelectorAll('.nav button');
+  buttons.forEach(function(b, idx){
+    var active = idx === i;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+}
+</script>
+</body>
+</html>
