@@ -4,7 +4,7 @@ services:
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgresql+psycopg://srs:srs@pgbouncer:5432/srs
+      DATABASE_URL: postgresql+psycopg://srs:srs@172.19.0.3:5432/srs
       # Two worker threads let two bulk-AI files process concurrently while
       # still keeping GIL contention low. Override per host via .env if needed.
       JOB_WORKER_THREADS: "2"

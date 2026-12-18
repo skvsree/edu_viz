@@ -19,7 +19,7 @@ from time import sleep
 from datetime import datetime, timedelta
 import threading
 
-from app.api.deps import current_user
+from app.api.deps import bulk_import_or_session_user, current_user
 from app.api.routers.pages import templates
 from app.core.db import get_db
 from app.models import (
@@ -780,7 +780,7 @@ def export_anki_mcqs(deck_id: str, user: User = Depends(current_user), db: Sessi
 @router.get("/decks/{deck_id}/export-db")
 def export_deck_db(
     deck_id: str,
-    user: User = Depends(current_user),
+    user: User = Depends(bulk_import_or_session_user),
     db: Session = Depends(get_db),
 ):
     """Export a deck as a portable SQLite .db file containing metadata, flashcards,
