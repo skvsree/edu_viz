@@ -390,16 +390,28 @@ def delete_decks_bulk(
     if not request.deck_ids:
         raise HTTPException(status_code=400, detail="No deck IDs provided")
 
+    # Deduplicate while preserving order, then load all decks in one query.
+    deck_ids = list(dict.fromkeys(request.deck_ids))
+    decks = db.execute(select(Deck).where(Deck.id.in_(deck_ids))).scalars().all()
+    by_id = {deck.id: deck for deck in decks}
+    now = datetime.utcnow()
     deleted_count = 0
-    for deck_id in request.deck_ids:
-        deck = db.get(Deck, deck_id)
+    skipped_count = 0
+    for deck_id in deck_ids:
+        deck = by_id.get(deck_id)
         if deck and can_manage_deck(user, deck) and not deck.is_deleted:
             deck.is_deleted = True
-            deck.deleted_at = datetime.utcnow()
+            deck.deleted_at = now
             deleted_count += 1
+        else:
+            skipped_count += 1
     db.commit()
 
-    return {"success": True, "deleted_count": deleted_count}
+    return {
+        "success": True,
+        "deleted_count": deleted_count,
+        "skipped_count": skipped_count,
+    }
 
 
 class FolderMoveRequest(BaseModel):

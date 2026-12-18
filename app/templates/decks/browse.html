@@ -457,6 +457,29 @@
   </form>
 </dialog>
 
+<dialog id="delete-progress-modal" class="modal" aria-labelledby="delete-progress-title">
+  <div class="modal__surface" style="max-width:420px;">
+    <div class="modal__header">
+      <div>
+        <h3 id="delete-progress-title">Deleting items</h3>
+      </div>
+      <button type="button" class="modal__close" onclick="document.getElementById('delete-progress-modal').close()" aria-label="Close">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M18 6 6 18"></path>
+          <path d="m6 6 12 12"></path>
+        </svg>
+      </button>
+    </div>
+    <div class="modal__body">
+      <p id="delete-progress-status" style="margin:0 0 0.75rem; color:var(--text-color);">Preparing deletion...</p>
+      <div style="height:10px; background:var(--border-color); border-radius:999px; overflow:hidden;">
+        <div id="delete-progress-bar" style="height:100%; width:0%; background:#2563eb; transition:width 0.2s ease;"></div>
+      </div>
+      <p id="delete-progress-error" class="ai-upload-progress-error" hidden style="margin:0.75rem 0 0;"></p>
+    </div>
+  </div>
+</dialog>
+
 <dialog id="browse-info-modal" class="modal" aria-labelledby="browse-info-title">
   <div class="modal__surface" style="max-width:420px;">
     <div class="modal__header">
@@ -1742,19 +1765,61 @@ dialog.modal::backdrop {
       if (folders.length) parts.push(folders.length + " folder" + (folders.length>1?"s":""));
       if (decks.length) parts.push(decks.length + " deck" + (decks.length>1?"s":""));
       if (!confirm("Delete " + parts.join(" and ") + "?")) return;
+
+      const progressModal = document.getElementById("delete-progress-modal");
+      const progressStatus = document.getElementById("delete-progress-status");
+      const progressBar = document.getElementById("delete-progress-bar");
+      const progressError = document.getElementById("delete-progress-error");
+      const total = folders.length + decks.length;
+      let processed = 0;
       let ok = true;
+      const updateProgress = (label) => {
+        const pct = total ? Math.round((processed / total) * 100) : 100;
+        if (progressBar) progressBar.style.width = pct + "%";
+        if (progressStatus) progressStatus.textContent = label || `Deleting ${processed} of ${total}...`;
+      };
+
+      if (progressError) {
+        progressError.hidden = true;
+        progressError.textContent = "";
+      }
+      updateProgress("Starting deletion...");
+      if (progressModal && typeof progressModal.showModal === "function") {
+        progressModal.showModal();
+      }
+
       for (const f of folders) {
         const r = await fetch("/folders/" + f.id + "/delete", {method:"POST"});
         if (!r.ok) ok = false;
+        processed += 1;
+        updateProgress();
       }
-      for (const d of decks) {
-        const r = await fetch("/api/v1/decks/" + d.id, {method:"DELETE"});
-        if (!r.ok) ok = false;
+
+      const BATCH_SIZE = 25;
+      for (let i = 0; i < decks.length; i += BATCH_SIZE) {
+        const batch = decks.slice(i, i + BATCH_SIZE);
+        try {
+          const r = await fetch("/api/v1/decks/delete", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({deck_ids: batch.map(d => d.id)}),
+          });
+          if (!r.ok) ok = false;
+        } catch {
+          ok = false;
+        }
+        processed += batch.length;
+        updateProgress();
       }
+
       if (ok) {
+        if (progressModal) progressModal.close();
         getAllCheckboxes().forEach(cb => { cb.checked = false; });
         syncSelected();
         window.location.reload();
+      } else if (progressError) {
+        progressError.textContent = "Some items could not be deleted. Check your permissions and try again.";
+        progressError.hidden = false;
       }
     });
   }
