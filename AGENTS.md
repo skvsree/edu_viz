@@ -259,3 +259,11 @@ Work lives on `feature/concept-maps` (unpushed). Core idea: long-running AI work
 - Routes: `GET /mock-tests` (deck picker + history), `POST /mock-tests` (creates a `Test` with `create_mock_test` and redirects to `/tests/{id}`). Entry point is the `Mock Test` button on the dashboard.
 - Access for mock tests requires `can_access_tests` on every selected deck (`can_access_mock_test`); test throttle is checked per selected deck.
 - Question count is total across all selected decks; `0`/All uses every MCQ in the selected decks.
+
+## Dashboard onboarding and recent activity
+
+- When a user has no favorite decks, the dashboard shows a "What are you preparing for?" prompt with NEET and NCERT buttons.
+- NEET/NCERT buttons resolve a folder by case-insensitive name (`_resolve_topic_folder_url`); if the folder is missing (e.g. NEET in QA), they fall back to `/decks/browse?q=<topic>`.
+- Recent folder visits and deck opens are stored per user in `user_recent_items` (`UserRecentItem`, migration `0038_recent_activity`) via `app/services/recent_activity.py`.
+- `browse_decks` and `_dashboard_response` record folder visits; `deck_overview` records deck opens.
+- Dashboard recent sections show up to 8 recent folders and 8 recent decks; suggested decks are ranked by recent deck opens (+3) and recent folder ancestry (+2), then name.

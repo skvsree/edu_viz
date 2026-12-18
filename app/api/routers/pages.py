@@ -32,6 +32,7 @@ from app.models import (
     ConceptMap,
     ConceptMapStatus,
     Deck,
+    Folder,
     Job,
     Organization,
     Review,
@@ -1450,6 +1451,130 @@ def _deck_content_response(
     )
 
 
+def _folder_path_label(db: Session, folder_id: UUID | None) -> str:
+    if not folder_id:
+        return "Root"
+    parts: list[str] = []
+    current_id: UUID | None = folder_id
+    while current_id:
+        node = db.get(Folder, current_id)
+        if not node:
+            break
+        parts.insert(0, node.name)
+        current_id = node.parent_id
+    return " / ".join(parts) if parts else "Root"
+
+
+def _resolve_topic_folder_url(db: Session, name: str) -> str:
+    folder = (
+        db.execute(
+            select(Folder)
+            .where(func.lower(Folder.name) == name.lower())
+            .order_by(Folder.created_at.asc())
+        )
+        .scalars()
+        .first()
+    )
+    if folder:
+        return f"/decks/browse?folder={folder.id}"
+    return f"/decks/browse?q={name.lower()}"
+
+
+def _load_dashboard_recent(db: Session, user: User):
+    from app.services.recent_activity import list_recent_items
+
+    recent_folder_rows = list_recent_items(
+        db, user_id=user.id, item_type="folder", limit=8
+    )
+    recent_folders = []
+    recent_folder_ids = set()
+    for row in recent_folder_rows:
+        folder = db.get(Folder, row.item_id)
+        if not folder:
+            continue
+        recent_folder_ids.add(folder.id)
+        recent_folders.append(
+            {
+                "id": str(folder.id),
+                "name": folder.name,
+                "path": _folder_path_label(db, folder.id),
+                "url": f"/decks/browse?folder={folder.id}",
+            }
+        )
+
+    recent_deck_rows = list_recent_items(
+        db, user_id=user.id, item_type="deck", limit=8
+    )
+    recent_decks = []
+    recent_deck_ids = set()
+    for row in recent_deck_rows:
+        deck = db.get(Deck, row.item_id)
+        if not deck or getattr(deck, "is_deleted", False):
+            continue
+        if not can_access_deck(user, deck):
+            continue
+        recent_deck_ids.add(deck.id)
+        recent_decks.append(
+            {
+                "deck": deck,
+                "folder_path": _folder_path_label(
+                    db, getattr(deck, "folder_id", None)
+                ),
+                "url": f"/decks/{deck.id}",
+            }
+        )
+    return recent_folders, recent_decks, recent_folder_ids, recent_deck_ids
+
+
+def _rank_suggested_decks(
+    db: Session,
+    deck_stats: list,
+    favorite_deck_ids: set[str],
+    recent_deck_ids: set,
+    recent_folder_ids: set,
+) -> list:
+    def score(item) -> int:
+        deck = item.deck
+        value = 0
+        if deck.id in recent_deck_ids:
+            value += 3
+        folder_id = getattr(deck, "folder_id", None)
+        seen = set()
+        while folder_id and folder_id not in seen:
+            seen.add(folder_id)
+            if folder_id in recent_folder_ids:
+                value += 2
+                break
+            folder = db.get(Folder, folder_id)
+            if not folder:
+                break
+            folder_id = folder.parent_id
+        return value
+
+    candidates = [
+        item for item in deck_stats if str(item.deck.id) not in favorite_deck_ids
+    ]
+    candidates.sort(
+        key=lambda item: (
+            -score(item),
+            (getattr(item.deck, "name", "") or "").lower(),
+        )
+    )
+    return candidates[:12]
+
+
+def _record_recent_safe(db: Session, *, user_id, item_type: str, item_id) -> None:
+    try:
+        from app.services.recent_activity import record_recent_item
+
+        record_recent_item(
+            db, user_id=user_id, item_type=item_type, item_id=item_id
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to record recent activity: %s", exc)
+        db.rollback()
+
+
 def _dashboard_response(
     request: Request,
     *,
@@ -1480,19 +1605,9 @@ def _dashboard_response(
         .all()
     )
     favorite_deck_ids = {str(f) for f in fav_rows}
-
-    def _folder_path_label(folder_id: UUID | None) -> str:
-        if not folder_id:
-            return "Root"
-        parts: list[str] = []
-        current_id: UUID | None = folder_id
-        while current_id:
-            node = db.get(Folder, current_id)
-            if not node:
-                break
-            parts.insert(0, node.name)
-            current_id = node.parent_id
-        return " / ".join(parts) if parts else "Root"
+    has_favorites = bool(favorite_deck_ids)
+    neet_folder_url = _resolve_topic_folder_url(db, "neet")
+    ncert_folder_url = _resolve_topic_folder_url(db, "ncert")
 
     # If favorites exist, show those on dashboard. Otherwise fall back to all accessible decks
     displayed_stats = deck_stats
@@ -1504,19 +1619,12 @@ def _dashboard_response(
     favorite_deck_stats = [
         {
             "deck": item.deck,
-            "folder_path": _folder_path_label(getattr(item.deck, "folder_id", None)),
+            "folder_path": _folder_path_label(
+                db, getattr(item.deck, "folder_id", None)
+            ),
         }
         for item in displayed_stats
     ]
-
-    suggested_deck_stats = [
-        {
-            "deck": item.deck,
-            "folder_path": _folder_path_label(getattr(item.deck, "folder_id", None)),
-        }
-        for item in deck_stats
-        if str(item.deck.id) not in favorite_deck_ids
-    ][:12]
 
     # Folder context
     folders = []
@@ -1576,6 +1684,12 @@ def _dashboard_response(
                 .scalars()
                 .all()
             )
+            _record_recent_safe(
+                db,
+                user_id=user.id,
+                item_type="folder",
+                item_id=current_folder.id,
+            )
     else:
         # Root level — load root folders
         folder_rows = (
@@ -1600,6 +1714,25 @@ def _dashboard_response(
                 }
             )
 
+    recent_folders, recent_decks, recent_folder_ids, recent_deck_ids = (
+        _load_dashboard_recent(db, user)
+    )
+    suggested_deck_stats = [
+        {
+            "deck": item.deck,
+            "folder_path": _folder_path_label(
+                db, getattr(item.deck, "folder_id", None)
+            ),
+        }
+        for item in _rank_suggested_decks(
+            db,
+            deck_stats,
+            favorite_deck_ids,
+            recent_deck_ids,
+            recent_folder_ids,
+        )
+    ]
+
     return templates.TemplateResponse(
         "dashboard.html",
         {
@@ -1608,6 +1741,11 @@ def _dashboard_response(
             "deck_stats": favorite_deck_stats,
             "suggested_decks": suggested_deck_stats,
             "favorite_deck_ids": favorite_deck_ids,
+            "has_favorites": has_favorites,
+            "neet_folder_url": neet_folder_url,
+            "ncert_folder_url": ncert_folder_url,
+            "recent_folders": recent_folders,
+            "recent_decks": recent_decks,
             "can_manage_decks": can_manage_decks(user),
             "can_manage_deck": can_manage_deck,
             "dashboard_error": (
@@ -2031,6 +2169,12 @@ def browse_decks(
                 path_ids.insert(0, node)
                 node_id = node.parent_id
             breadcrumb = [(str(f.id), f.name) for f in path_ids]
+            _record_recent_safe(
+                db,
+                user_id=user.id,
+                item_type="folder",
+                item_id=current_folder.id,
+            )
 
     # Subfolders in current folder
     subfolders = []
@@ -3275,6 +3419,10 @@ def deck_overview(
     deck = db.get(Deck, deck_id)
     if not deck or not can_access_deck(user, deck):
         raise HTTPException(status_code=404)
+
+    _record_recent_safe(
+        db, user_id=user.id, item_type="deck", item_id=deck.id
+    )
 
     cards = (
         db.execute(

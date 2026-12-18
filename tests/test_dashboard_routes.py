@@ -26,6 +26,9 @@ class _ScalarResult:
     def first(self):
         return self.items[0] if self.items else None
 
+    def scalar_one_or_none(self):
+        return self.items[0] if self.items else None
+
     def __iter__(self):
         return iter(self.items)
 

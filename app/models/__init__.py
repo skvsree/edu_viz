@@ -22,6 +22,7 @@ from app.models.bulk_revision_notes import (  # noqa: F401
 from app.models.concept_map import ConceptMap, ConceptMapStatus  # noqa: F401
 from app.models.ai_provider_setting import AIProviderSetting  # noqa: F401
 from app.models.review import Review
+from app.models.recent_activity import UserRecentItem
 from app.models.tag import Tag, deck_tags
 from app.models.test import Test
 from app.models.test_deck import TestDeck
@@ -49,6 +50,7 @@ __all__ = [
     "Card",
     "CardState",
     "Review",
+    "UserRecentItem",
     "Tag",
     "deck_tags",
     "Test",
