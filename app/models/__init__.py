@@ -24,6 +24,7 @@ from app.models.ai_provider_setting import AIProviderSetting  # noqa: F401
 from app.models.review import Review
 from app.models.tag import Tag, deck_tags
 from app.models.test import Test
+from app.models.test_deck import TestDeck
 from app.models.test_question import TestQuestion
 from app.models.test_attempt import TestAttempt
 from app.models.test_attempt_answer import TestAttemptAnswer
@@ -51,6 +52,7 @@ __all__ = [
     "Tag",
     "deck_tags",
     "Test",
+    "TestDeck",
     "TestQuestion",
     "TestAttempt",
     "TestAttemptAnswer",

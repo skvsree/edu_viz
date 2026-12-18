@@ -29,7 +29,7 @@ BASE_DIR = Path(__file__).resolve().parent
 
 # Paths that are served as HTML pages (not API endpoints).
 # An unauthenticated request to any of these should redirect to home.
-_PAGE_PREFIXES = ("/dashboard", "/decks", "/review", "/tests", "/attempts", "/settings", "/analytics")
+_PAGE_PREFIXES = ("/dashboard", "/decks", "/review", "/tests", "/mock-tests", "/attempts", "/settings", "/analytics")
 
 app = FastAPI(
     title="edu selviz",

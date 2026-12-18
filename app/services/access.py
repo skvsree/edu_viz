@@ -260,6 +260,19 @@ def can_access_tests(user: Any, deck: Any) -> bool:
     return False
 
 
+def can_access_mock_test(user: Any, test: Any) -> bool:
+    """Check access to a mock test across all of its source decks."""
+    test_decks = getattr(test, "test_decks", None) or []
+    decks = []
+    for link in test_decks:
+        deck = getattr(link, "deck", None)
+        if deck is not None:
+            decks.append(deck)
+    if not decks:
+        return False
+    return all(can_access_tests(user, deck) for deck in decks)
+
+
 def can_open_test_center(
     user: Any,
     deck: Any,

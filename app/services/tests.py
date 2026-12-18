@@ -6,7 +6,7 @@ from datetime import datetime
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from app.models import Card, Test, TestAttempt, TestAttemptAnswer, TestQuestion
+from app.models import Card, Test, TestAttempt, TestAttemptAnswer, TestDeck, TestQuestion
 
 
 @dataclass(slots=True)
@@ -57,6 +57,79 @@ def create_test_from_deck(
     for pos, card in enumerate(selected, start=1):
         db.add(TestQuestion(test_id=test.id, card_id=card.id, position=pos))
     return test
+
+
+def create_mock_test(
+    db: Session,
+    *,
+    deck_ids: list,
+    created_by_user_id,
+    question_count: int | None = None,
+) -> Test:
+    """Create a mock test drawing MCQs from one or more decks."""
+    unique_deck_ids = list(dict.fromkeys(deck_ids))
+    if not unique_deck_ids:
+        raise ValueError("Select at least one deck.")
+
+    cards = (
+        db.execute(
+            select(Card)
+            .where(Card.deck_id.in_(unique_deck_ids), Card.card_type == "mcq")
+            .order_by(Card.created_at.asc())
+        )
+        .scalars()
+        .all()
+    )
+    if not cards:
+        raise ValueError("The selected decks have no MCQs yet.")
+
+    import random
+    random.shuffle(cards)
+    selected = cards[:question_count] if question_count else cards
+
+    now = datetime.now()
+    test = Test(
+        deck_id=None,
+        created_by_user_id=created_by_user_id,
+        title=f"Mock Test @ {now.strftime('%Y-%m-%d %H:%M')}",
+        description=None,
+        question_count=len(selected),
+        is_published=True,
+    )
+    db.add(test)
+    db.flush()
+    for deck_id in unique_deck_ids:
+        db.add(TestDeck(test_id=test.id, deck_id=deck_id))
+    for pos, card in enumerate(selected, start=1):
+        db.add(TestQuestion(test_id=test.id, card_id=card.id, position=pos))
+    return test
+
+
+def list_mock_tests(db: Session, *, user_id):
+    return (
+        db.execute(
+            select(Test)
+            .options(selectinload(Test.test_decks).selectinload(TestDeck.deck))
+            .where(Test.deck_id.is_(None), Test.created_by_user_id == user_id)
+            .order_by(Test.created_at.desc())
+        )
+        .scalars()
+        .all()
+    )
+
+
+def list_mock_attempts(db: Session, *, user_id):
+    return (
+        db.execute(
+            select(TestAttempt)
+            .join(Test, TestAttempt.test_id == Test.id)
+            .options(selectinload(TestAttempt.test))
+            .where(Test.deck_id.is_(None), TestAttempt.user_id == user_id)
+            .order_by(TestAttempt.completed_at.desc())
+        )
+        .scalars()
+        .all()
+    )
 
 
 def list_accessible_tests(db: Session, *, deck_id):
@@ -119,7 +192,7 @@ def build_test_report(db: Session, *, attempt_id):
             selectinload(TestAttempt.answers)
             .selectinload(TestAttemptAnswer.question)
             .selectinload(TestQuestion.card),
-            selectinload(TestAttempt.test),
+            selectinload(TestAttempt.test).selectinload(Test.test_decks).selectinload(TestDeck.deck),
         )
         .where(TestAttempt.id == attempt_id)
     ).scalar_one()

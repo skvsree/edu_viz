@@ -251,3 +251,11 @@ Work lives on `feature/concept-maps` (unpushed). Core idea: long-running AI work
 - `mcq_generations` had a model and live route code (`content.py`) but no migration ever created it, so MCQ generation raised `UndefinedTable` on any database built from migrations — `0031` creates it. The purge still tolerates an absent table (`_table_present`) so a missing table can never abort the delete transaction.
 - Migration mechanics: constraint names are read from `pg_constraint` (earlier migrations created them unnamed); `downgrade()` restores `NO ACTION` and drops the table. Code — including `alembic/versions/` — is **baked into the image**: `docker compose create` reuses the old image, so a rebuild is mandatory before a new migration runs (the first QA restart silently ran nothing because of this).
 - Known gap (pre-existing, not fixed): `process_concept_map_revision` imports `generate_concept_map_revision_pdf` from `app.services.concept_map`, but that function is defined nowhere, so every concept-map revision PDF job fails with an ImportError captured into `job.error_message`.
+
+## Mock tests (multi-deck)
+
+- Mock tests let a user select multiple accessible decks and take one combined MCQ test.
+- `Test.deck_id` is nullable: single-deck tests keep `deck_id`; mock tests have `deck_id = NULL` and link their source decks through `test_decks` (`TestDeck` model, migration `0037_mock_tests`).
+- Routes: `GET /mock-tests` (deck picker + history), `POST /mock-tests` (creates a `Test` with `create_mock_test` and redirects to `/tests/{id}`). Entry point is the `Mock Test` button on the dashboard.
+- Access for mock tests requires `can_access_tests` on every selected deck (`can_access_mock_test`); test throttle is checked per selected deck.
+- Question count is total across all selected decks; `0`/All uses every MCQ in the selected decks.

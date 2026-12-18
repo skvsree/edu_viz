@@ -113,7 +113,11 @@
             </div>
 
             <div class="test-report-footer">
+              {% if attempt.test.deck_id %}
               <a href="/decks/{{ attempt.test.deck_id }}/tests" class="button button-secondary">Back to tests</a>
+              {% else %}
+              <a href="/mock-tests" class="button button-secondary">Back to mock tests</a>
+              {% endif %}
             </div>
           </article>
         </section>

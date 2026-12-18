@@ -13,7 +13,7 @@ import logging
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session, selectinload
 from time import sleep
 from datetime import datetime, timedelta
@@ -32,12 +32,14 @@ from app.models import (
     Test,
     TestAttempt,
     TestAttemptAnswer,
+    TestDeck,
     TestQuestion,
     User,
 )
 from app.services.access import (
     ROLE_SYSTEM_ADMIN,
     can_access_deck,
+    can_access_mock_test,
     can_access_tests,
     can_import_mcq_json,
     can_manage_deck,
@@ -60,8 +62,10 @@ from app.services.content_extraction import extract_text
 from app.services.mcq_import import McqImportError, parse_mcq_json
 from app.services.tests import (
     build_test_report,
+    create_mock_test,
     create_test_from_deck,
     list_accessible_tests,
+    list_mock_attempts,
     submit_attempt,
     user_attempts_for_test,
 )
@@ -1108,6 +1112,181 @@ def create_test(
     return RedirectResponse(url=f"/tests/{test.id}", status_code=303)
 
 
+def _build_mock_deck_tree(db: Session, deck_options: list[dict]) -> list[dict]:
+    """Build a folder/deck tree for the mock test deck picker."""
+    from app.models import Folder
+
+    folder_cache: dict = {}
+
+    def load_folder(folder_id):
+        if folder_id not in folder_cache:
+            folder_cache[folder_id] = db.get(Folder, folder_id)
+        return folder_cache[folder_id]
+
+    for item in deck_options:
+        folder_id = getattr(item["deck"], "folder_id", None)
+        while folder_id:
+            folder = load_folder(folder_id)
+            if not folder:
+                break
+            folder_id = folder.parent_id
+
+    folder_nodes: dict = {}
+
+    def folder_node(folder_id):
+        if folder_id not in folder_nodes:
+            folder = folder_cache[folder_id]
+            folder_nodes[folder_id] = {
+                "type": "folder",
+                "id": str(folder.id),
+                "name": folder.name,
+                "children": [],
+                "deck_count": 0,
+                "mcq_count": 0,
+            }
+        return folder_nodes[folder_id]
+
+    root: list[dict] = []
+    for folder_id, folder in folder_cache.items():
+        if not folder:
+            continue
+        node = folder_node(folder_id)
+        parent_id = folder.parent_id
+        if parent_id and parent_id in folder_cache:
+            folder_node(parent_id)["children"].append(node)
+        else:
+            root.append(node)
+
+    for item in deck_options:
+        deck = item["deck"]
+        deck_node = {
+            "type": "deck",
+            "id": str(deck.id),
+            "name": deck.name,
+            "mcq_count": item["mcq_count"],
+        }
+        folder_id = getattr(deck, "folder_id", None)
+        if folder_id and folder_id in folder_nodes:
+            folder_nodes[folder_id]["children"].append(deck_node)
+        else:
+            root.append(deck_node)
+
+    def finalize(nodes: list[dict]) -> list[dict]:
+        folders = sorted(
+            (node for node in nodes if node["type"] == "folder"),
+            key=lambda node: node["name"].lower(),
+        )
+        decks = sorted(
+            (node for node in nodes if node["type"] == "deck"),
+            key=lambda node: node["name"].lower(),
+        )
+        for node in folders:
+            node["children"] = finalize(node["children"])
+            child_decks = [child for child in node["children"] if child["type"] == "deck"]
+            child_folders = [child for child in node["children"] if child["type"] == "folder"]
+            node["deck_count"] = len(child_decks) + sum(
+                child["deck_count"] for child in child_folders
+            )
+            node["mcq_count"] = sum(child["mcq_count"] for child in child_decks) + sum(
+                child["mcq_count"] for child in child_folders
+            )
+        return folders + decks
+
+    return finalize(root)
+
+
+@router.get("/mock-tests", response_class=HTMLResponse)
+def mock_tests_page(request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    from app.services.access import load_browse_deck_query
+
+    decks = (
+        db.execute(load_browse_deck_query(user).order_by(Deck.name.asc()))
+        .scalars()
+        .unique()
+        .all()
+    )
+    accessible_decks = [deck for deck in decks if can_access_tests(user, deck)]
+    mcq_counts: dict = {}
+    if accessible_decks:
+        mcq_counts = dict(
+            db.execute(
+                select(Card.deck_id, func.count(Card.id))
+                .where(
+                    Card.deck_id.in_([deck.id for deck in accessible_decks]),
+                    Card.card_type == "mcq",
+                )
+                .group_by(Card.deck_id)
+            ).all()
+        )
+    deck_options = [
+        {"deck": deck, "mcq_count": int(mcq_counts.get(deck.id, 0))}
+        for deck in accessible_decks
+    ]
+    deck_tree = _build_mock_deck_tree(db, deck_options)
+    attempts = list_mock_attempts(db, user_id=user.id)
+    return templates.TemplateResponse(
+        "tests/mock.html",
+        {
+            "request": request,
+            "user": user,
+            "deck_options": deck_options,
+            "deck_tree": deck_tree,
+            "attempts": attempts,
+            "title": "Mock Tests",
+        },
+    )
+
+
+@router.post("/mock-tests")
+def create_mock_test_route(
+    deck_ids: list[str] = Form(default=[]),
+    count: int = Form(default=0),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    from app.services.access import check_test_throttle
+
+    unique_ids = list(dict.fromkeys(deck_ids))
+    if not unique_ids:
+        return RedirectResponse(
+            url=f"/mock-tests?error={quote_plus('Select at least one deck.')}",
+            status_code=303,
+        )
+
+    decks = []
+    for deck_id in unique_ids:
+        deck = db.get(Deck, deck_id)
+        if not deck or not can_access_deck(user, deck) or not can_access_tests(user, deck):
+            return RedirectResponse(
+                url=f"/mock-tests?error={quote_plus('One or more selected decks are not available for tests.')}",
+                status_code=303,
+            )
+        decks.append(deck)
+
+    for deck in decks:
+        allowed, error_msg = check_test_throttle(user, deck, db)
+        if not allowed:
+            return RedirectResponse(
+                url=f"/mock-tests?error={quote_plus(error_msg)}",
+                status_code=303,
+            )
+
+    try:
+        test = create_mock_test(
+            db,
+            deck_ids=[deck.id for deck in decks],
+            created_by_user_id=user.id,
+            question_count=count or None,
+        )
+    except ValueError as exc:
+        return RedirectResponse(
+            url=f"/mock-tests?error={quote_plus(str(exc))}",
+            status_code=303,
+        )
+    db.commit()
+    return RedirectResponse(url=f"/tests/{test.id}", status_code=303)
+
+
 @router.get("/tests/{test_id}", response_class=HTMLResponse)
 def take_test_page(test_id: str, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)):
     test = db.execute(
@@ -1115,10 +1294,17 @@ def take_test_page(test_id: str, request: Request, user: User = Depends(current_
         .options(
             selectinload(Test.questions).selectinload(TestQuestion.card),
             selectinload(Test.deck),
+            selectinload(Test.test_decks).selectinload(TestDeck.deck),
         )
         .where(Test.id == test_id)
     ).scalar_one_or_none()
-    if not test or not can_access_tests(user, test.deck):
+    if not test:
+        raise HTTPException(status_code=404)
+    if getattr(test, "deck", None) is not None:
+        allowed = can_access_tests(user, test.deck)
+    else:
+        allowed = can_access_mock_test(user, test)
+    if not allowed:
         raise HTTPException(status_code=404)
 
     questions = sorted(test.questions, key=lambda item: item.position)
@@ -1144,8 +1330,21 @@ async def submit_test(
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ):
-    test = db.execute(select(Test).options(selectinload(Test.deck)).where(Test.id == test_id)).scalar_one_or_none()
-    if not test or not can_access_tests(user, test.deck):
+    test = db.execute(
+        select(Test)
+        .options(
+            selectinload(Test.deck),
+            selectinload(Test.test_decks).selectinload(TestDeck.deck),
+        )
+        .where(Test.id == test_id)
+    ).scalar_one_or_none()
+    if not test:
+        raise HTTPException(status_code=404)
+    if getattr(test, "deck", None) is not None:
+        allowed = can_access_tests(user, test.deck)
+    else:
+        allowed = can_access_mock_test(user, test)
+    if not allowed:
         raise HTTPException(status_code=404)
     answers: dict[str, int | None] = {}
     form = await request.form()
