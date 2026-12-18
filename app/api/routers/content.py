@@ -793,7 +793,8 @@ def export_deck_db(
         .where(Card.deck_id == deck.id)
         .order_by(Card.created_at.asc())
     ).scalars().all()
-    db_path = Path(tempfile.mkdtemp()) / f"{deck.name.lower().replace(' ', '_')}.db"
+    safe_name = re.sub(r"[^a-z0-9_-]+", "_", deck.name.lower()).strip("_") or "deck"
+    db_path = Path(tempfile.mkdtemp()) / f"{safe_name}.db"
     with sqlite3.connect(str(db_path)) as conn:
         conn.executescript("""
             CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
