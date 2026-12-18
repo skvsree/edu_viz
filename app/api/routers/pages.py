@@ -1509,6 +1509,15 @@ def _dashboard_response(
         for item in displayed_stats
     ]
 
+    suggested_deck_stats = [
+        {
+            "deck": item.deck,
+            "folder_path": _folder_path_label(getattr(item.deck, "folder_id", None)),
+        }
+        for item in deck_stats
+        if str(item.deck.id) not in favorite_deck_ids
+    ][:12]
+
     # Folder context
     folders = []
     breadcrumb = []
@@ -1597,6 +1606,7 @@ def _dashboard_response(
             "request": request,
             "user": user,
             "deck_stats": favorite_deck_stats,
+            "suggested_decks": suggested_deck_stats,
             "favorite_deck_ids": favorite_deck_ids,
             "can_manage_decks": can_manage_decks(user),
             "can_manage_deck": can_manage_deck,
@@ -2112,7 +2122,7 @@ def browse_decks(
     offset = (page - 1) * BROWSE_PAGE_SIZE
     decks = (
         db.execute(
-            base_q.order_by(Deck.access_level.desc(), Deck.created_at.desc())
+            base_q.order_by(Deck.name.asc())
             .limit(BROWSE_PAGE_SIZE)
             .offset(offset)
         )
@@ -2128,7 +2138,7 @@ def browse_decks(
             .where(deck_filter)
             .where(Deck.folder_id.is_(None))
             .group_by(Deck.id)
-            .order_by(Deck.access_level.desc(), Deck.created_at.desc())
+            .order_by(Deck.name.asc())
         )
         root_decks = db.execute(root_q).scalars().all()
 

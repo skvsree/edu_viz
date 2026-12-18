@@ -64,6 +64,7 @@ def list_favorite_decks(
                 UserDeckFavorite.user_id == user.id,
                 Deck.is_deleted.is_(False),
             )
+            .order_by(Deck.name.asc())
         )
         .scalars()
         .all()

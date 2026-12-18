@@ -67,18 +67,8 @@ SOURCE_LABEL = "bulk-ai-upload"  # matches the bulk-ai-upload path so cross-env 
 # this script does not import the heavy job_worker/app.models module tree).
 # --------------------------------------------------------------------------- #
 def extract_text_from_pdf(path: Path) -> str:
-    try:
-        import pypdf
-        reader = pypdf.PdfReader(str(path))
-        parts = []
-        for page in reader.pages:
-            text = page.extract_text()
-            if text:
-                parts.append(text)
-        if parts:
-            return "\n".join(parts)
-    except Exception as exc:  # noqa: BLE001 - surface a clean message below
-        print(f"! pypdf failed for {path}: {exc}", file=sys.stderr)
+    # Prefer PyMuPDF: it is substantially faster and uses less CPU than pypdf
+    # for the large NCERT PDFs. Fall back to pypdf only if PyMuPDF fails.
     try:
         import pymupdf
         doc = pymupdf.open(str(path))
@@ -89,8 +79,20 @@ def extract_text_from_pdf(path: Path) -> str:
                 parts.append(text)
         if parts:
             return "\n".join(parts)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - surface a clean message below
         print(f"! pymupdf failed for {path}: {exc}", file=sys.stderr)
+    try:
+        import pypdf
+        reader = pypdf.PdfReader(str(path))
+        parts = []
+        for page in reader.pages:
+            text = page.extract_text()
+            if text:
+                parts.append(text)
+        if parts:
+            return "\n".join(parts)
+    except Exception as exc:
+        print(f"! pypdf failed for {path}: {exc}", file=sys.stderr)
     return ""
 
 
@@ -201,7 +203,10 @@ def write_deck_db(
     revision_notes: str | None,
 ) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(output) as conn:
+    tmp = output.with_name(output.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    conn = sqlite3.connect(tmp)
+    try:
         conn.executescript(
             """
             CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -233,6 +238,10 @@ def write_deck_db(
         )
         if revision_notes is not None:
             conn.execute("INSERT INTO revision_notes VALUES (?)", (revision_notes,))
+        conn.commit()
+    finally:
+        conn.close()
+    os.replace(tmp, output)
 
 
 def resolve_pdf(arg: str) -> Path:
@@ -270,6 +279,7 @@ def main() -> int:
     ap.add_argument("--max-chars", type=int, default=None)
     ap.add_argument("--overlap-chars", type=int, default=None)
     ap.add_argument("--limit-chunks", type=int, default=0, help="smoke test: stop after N chunks")
+    ap.add_argument("--fast", action="store_true", help="optimized generation: merged mode, 1 round, larger chunks")
     args = ap.parse_args()
 
     provider_name = (settings.ai_provider or "deepseek").strip().lower()
@@ -278,11 +288,19 @@ def main() -> int:
         return 2
 
     # Bulk-ai-upload pass plan (env overrides the app defaults in .env).
-    modes = ("merged",) if getattr(settings, "ai_merge_modes", False) else ("core", "mechanisms", "traps")
-    pass_items = args.pass_items or max(1, int(getattr(settings, "ai_pass_items", 6) or 1))
-    pass_rounds = args.pass_rounds or max(1, int(getattr(settings, "ai_pass_rounds", 3) or 1))
-    max_chars = args.max_chars or max(1000, int(getattr(settings, "ai_chunk_chars", 6000) or 6000))
-    overlap_chars = args.overlap_chars or max(0, int(getattr(settings, "ai_chunk_overlap_chars", 800) or 800))
+    if args.fast:
+        # One merged pass per chunk instead of 3 modes x 3 rounds = 9 calls.
+        modes = ("merged",)
+        pass_items = args.pass_items or 8
+        pass_rounds = args.pass_rounds or 1
+        max_chars = args.max_chars or 10000
+        overlap_chars = args.overlap_chars or 500
+    else:
+        modes = ("merged",) if getattr(settings, "ai_merge_modes", False) else ("core", "mechanisms", "traps")
+        pass_items = args.pass_items or max(1, int(getattr(settings, "ai_pass_items", 6) or 1))
+        pass_rounds = args.pass_rounds or max(1, int(getattr(settings, "ai_pass_rounds", 3) or 1))
+        max_chars = args.max_chars or max(1000, int(getattr(settings, "ai_chunk_chars", 6000) or 6000))
+        overlap_chars = args.overlap_chars or max(0, int(getattr(settings, "ai_chunk_overlap_chars", 800) or 800))
 
     pdf_path = resolve_pdf(args.pdf)
     text = extract_text_from_pdf(pdf_path)

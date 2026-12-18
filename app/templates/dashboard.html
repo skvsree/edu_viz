@@ -84,6 +84,41 @@
     {% endif %}
   </section>
 
+  {% if suggested_decks %}
+  <section class="card dashboard-decks">
+    <div class="section-heading dashboard-decks__heading">
+      <div>
+        <p class="panel-label">Recommended for you</p>
+        <h2 class="section-title">Suggested decks</h2>
+      </div>
+      <div class="dashboard-actions">
+        <a href="/decks/browse" class="button button-small">Browse all decks</a>
+      </div>
+    </div>
+    <div class="deck-grid deck-grid--dashboard" id="suggested-grid">
+      {% for item in suggested_decks %}
+        <article class="deck-card deck-card--simple" data-name="{{ item.deck.name | lower }}" data-deck-id="{{ item.deck.id }}">
+          <div class="deck-card__header">
+            <div class="deck-card__title-block">
+              <a href="/decks/{{ item.deck.id }}" class="deck-card__title-link">
+                <h3 class="deck-card__title">{{ item.deck.name }}</h3>
+              </a>
+              <div class="deck-card__path">{{ item.folder_path }}</div>
+            </div>
+            <button type="button" class="deck-favorite-btn" data-deck-id="{{ item.deck.id }}" title="Add to favorites" aria-label="Add to favorites">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/></svg>
+            </button>
+          </div>
+          <div class="deck-card__actions">
+            <a href="/decks/{{ item.deck.id }}" class="button button-secondary button-small">Open</a>
+            <a href="/review?deck_id={{ item.deck.id }}" class="button button-secondary button-small">Review</a>
+          </div>
+        </article>
+      {% endfor %}
+    </div>
+  </section>
+  {% endif %}
+
   <style>
     .deck-card__title-block {
       min-width: 0;

@@ -16,7 +16,7 @@ def list_accessible_deck_stats(db: Session, *, user: User) -> list[DashboardDeck
             select(Deck)
             .options(selectinload(Deck.organization), selectinload(Deck.tags))
             .where(accessible_deck_clause(user))
-            .order_by(Deck.is_global.desc(), Deck.created_at.desc())
+            .order_by(Deck.name.asc())
         )
         .scalars()
         .all()
