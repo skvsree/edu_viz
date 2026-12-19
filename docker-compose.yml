@@ -46,7 +46,7 @@ services:
   pgbouncer:
     image: edoburu/pgbouncer:latest
     environment:
-      DB_HOST: db
+      DB_HOST: 172.19.0.4
       DB_PORT: 5432
       DB_USER: srs
       DB_PASSWORD: srs

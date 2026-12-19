@@ -15,6 +15,49 @@
     </section>
   {% endif %}
 
+  {% if recent_folders or recent_decks %}
+  <section class="card dashboard-recent">
+    <div class="section-heading dashboard-decks__heading">
+      <div>
+        <p class="panel-label">Pick up where you left off</p>
+        <h2 class="section-title">Recent activity</h2>
+      </div>
+    </div>
+    <div class="dashboard-recent__grid">
+      <div class="dashboard-recent__column">
+        <p class="panel-label">Recent folders</p>
+        {% if recent_folders %}
+        <div class="dashboard-recent__list">
+          {% for folder in recent_folders %}
+          <a href="{{ folder.url }}" class="dashboard-recent__item">
+            <strong>{{ folder.name }}</strong>
+            <span class="muted">{{ folder.path }}</span>
+          </a>
+          {% endfor %}
+        </div>
+        {% else %}
+        <p class="muted">No folders visited yet.</p>
+        {% endif %}
+      </div>
+      <div class="dashboard-recent__column">
+        <p class="panel-label">Recent decks</p>
+        {% if recent_decks %}
+        <div class="dashboard-recent__list">
+          {% for item in recent_decks %}
+          <a href="{{ item.url }}" class="dashboard-recent__item">
+            <strong>{{ item.deck.name }}</strong>
+            <span class="muted">{{ item.folder_path }}</span>
+          </a>
+          {% endfor %}
+        </div>
+        {% else %}
+        <p class="muted">No decks opened yet.</p>
+        {% endif %}
+      </div>
+    </div>
+  </section>
+  {% endif %}
+
   {% if not has_favorites %}
   <section class="card dashboard-onboarding">
     <div class="section-heading">
@@ -47,7 +90,7 @@
       </div>
       <div class="dashboard-actions">
         <div class="metric-pill">
-          <strong>{{ deck_stats|length }}</strong>
+          <strong>{{ favorite_count }}</strong>
           <span>Favorites</span>
         </div>
         <a href="/decks/browse" class="button button-small">Browse Decks</a>
@@ -100,49 +143,6 @@
       </div>
     {% endif %}
   </section>
-
-  {% if recent_folders or recent_decks %}
-  <section class="card dashboard-recent">
-    <div class="section-heading dashboard-decks__heading">
-      <div>
-        <p class="panel-label">Pick up where you left off</p>
-        <h2 class="section-title">Recent activity</h2>
-      </div>
-    </div>
-    <div class="dashboard-recent__grid">
-      <div class="dashboard-recent__column">
-        <p class="panel-label">Recent folders</p>
-        {% if recent_folders %}
-        <div class="dashboard-recent__list">
-          {% for folder in recent_folders %}
-          <a href="{{ folder.url }}" class="dashboard-recent__item">
-            <strong>{{ folder.name }}</strong>
-            <span class="muted">{{ folder.path }}</span>
-          </a>
-          {% endfor %}
-        </div>
-        {% else %}
-        <p class="muted">No folders visited yet.</p>
-        {% endif %}
-      </div>
-      <div class="dashboard-recent__column">
-        <p class="panel-label">Recent decks</p>
-        {% if recent_decks %}
-        <div class="dashboard-recent__list">
-          {% for item in recent_decks %}
-          <a href="{{ item.url }}" class="dashboard-recent__item">
-            <strong>{{ item.deck.name }}</strong>
-            <span class="muted">{{ item.folder_path }}</span>
-          </a>
-          {% endfor %}
-        </div>
-        {% else %}
-        <p class="muted">No decks opened yet.</p>
-        {% endif %}
-      </div>
-    </div>
-  </section>
-  {% endif %}
 
   {% if suggested_decks %}
   <section class="card dashboard-decks">
@@ -212,6 +212,9 @@
     .deck-card__count-pill--processing {
       color: #2563eb;
       border-color: color-mix(in srgb, #2563eb 35%, var(--border-color));
+    }
+    .deck-card__count-pill[hidden] {
+      display: none;
     }
     .dashboard-onboarding__options {
       display: flex;

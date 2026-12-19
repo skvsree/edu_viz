@@ -41,6 +41,13 @@
       <main class="review-main">
         <section class="review-area">
           <article class="card review-focus-card stack-md test-report-card">
+            {% if retake_error %}
+            <div class="status-banner status-banner--error" style="margin-bottom: 1rem;">
+              <strong>Could not start a new test.</strong>
+              <span>{{ retake_error }}</span>
+            </div>
+            {% endif %}
+
             <div class="test-report-header">
               <p class="panel-label">Analysis report</p>
               <h1 class="section-title">{{ attempt.test.title }}</h1>
@@ -62,6 +69,18 @@
                   <span class="test-report-stat-label">Completed</span>
                   <span class="test-report-stat-value">{{ attempt.completed_at.strftime('%d %b %Y %H:%M') }}</span>
                 </span>
+              </div>
+              <div class="test-report-decks" style="margin-top: 1rem;">
+                <p class="panel-label">Decks used</p>
+                {% if decks %}
+                <ul style="margin: 0.35rem 0 0; padding-left: 1.1rem;">
+                  {% for deck in decks %}
+                  <li>{{ deck.name }}</li>
+                  {% endfor %}
+                </ul>
+                {% else %}
+                <p class="muted">No decks recorded.</p>
+                {% endif %}
               </div>
             </div>
 
@@ -113,6 +132,11 @@
             </div>
 
             <div class="test-report-footer">
+              {% if attempt.user_id == user.id %}
+              <form method="post" action="/attempts/{{ attempt.id }}/retake" style="display: inline;">
+                <button type="submit" class="button">Take test again</button>
+              </form>
+              {% endif %}
               {% if attempt.test.deck_id %}
               <a href="/decks/{{ attempt.test.deck_id }}/tests" class="button button-secondary">Back to tests</a>
               {% else %}

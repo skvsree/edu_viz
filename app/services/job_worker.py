@@ -1989,7 +1989,12 @@ def run_worker_loop():
         except Exception as e:
             print(f"Error claiming jobs: {e}", file=sys.stderr)
         finally:
-            db.close()
+            try:
+                db.close()
+            except Exception as close_exc:
+                # A broken DB connection can also fail during rollback/close;
+                # never let that kill the worker thread.
+                print(f"Error closing worker session: {close_exc}", file=sys.stderr)
 
         if not _shutdown:
             time.sleep(POLL_INTERVAL)

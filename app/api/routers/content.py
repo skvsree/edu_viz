@@ -1367,6 +1367,15 @@ def attempt_report_page(
     attempt, summary = build_test_report(db, attempt_id=attempt_id)
     if attempt.user_id != user.id and user.role != ROLE_SYSTEM_ADMIN:
         raise HTTPException(status_code=404)
+    test = attempt.test
+    if getattr(test, "deck_id", None):
+        decks = [test.deck] if getattr(test, "deck", None) else []
+    else:
+        decks = [
+            link.deck
+            for link in (getattr(test, "test_decks", None) or [])
+            if getattr(link, "deck", None)
+        ]
     return templates.TemplateResponse(
         "tests/report.html",
         {
@@ -1374,9 +1383,88 @@ def attempt_report_page(
             "user": user,
             "attempt": attempt,
             "summary": summary,
+            "decks": decks,
+            "retake_error": request.query_params.get("error"),
             "title": f"Report | {attempt.test.title}",
         },
     )
+
+
+@router.post("/attempts/{attempt_id}/retake")
+def retake_test_from_report(
+    attempt_id: str,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    from app.services.access import check_test_throttle
+
+    attempt = db.execute(
+        select(TestAttempt)
+        .options(
+            selectinload(TestAttempt.test)
+            .selectinload(Test.test_decks)
+            .selectinload(TestDeck.deck),
+            selectinload(TestAttempt.test).selectinload(Test.deck),
+        )
+        .where(TestAttempt.id == attempt_id)
+    ).scalar_one_or_none()
+    if not attempt or attempt.user_id != user.id:
+        raise HTTPException(status_code=404)
+
+    test = attempt.test
+    if getattr(test, "deck_id", None):
+        deck = getattr(test, "deck", None) or db.get(Deck, test.deck_id)
+        if not deck or not can_access_tests(user, deck):
+            raise HTTPException(status_code=404)
+        decks = [deck]
+    else:
+        decks = [
+            link.deck
+            for link in (getattr(test, "test_decks", None) or [])
+            if getattr(link, "deck", None)
+        ]
+        if not decks or not can_access_mock_test(user, test):
+            raise HTTPException(status_code=404)
+
+    for deck in decks:
+        allowed, error_msg = check_test_throttle(user, deck, db)
+        if not allowed:
+            return RedirectResponse(
+                url=f"/attempts/{attempt.id}?error={quote_plus(error_msg)}",
+                status_code=303,
+            )
+
+    previous_card_ids = (
+        db.execute(
+            select(TestQuestion.card_id).where(TestQuestion.test_id == test.id)
+        )
+        .scalars()
+        .all()
+    )
+    try:
+        if getattr(test, "deck_id", None):
+            new_test = create_test_from_deck(
+                db,
+                deck_id=test.deck_id,
+                created_by_user_id=user.id,
+                question_count=test.question_count or None,
+                exclude_card_ids=previous_card_ids,
+            )
+        else:
+            new_test = create_mock_test(
+                db,
+                deck_ids=[deck.id for deck in decks],
+                created_by_user_id=user.id,
+                question_count=test.question_count or None,
+                exclude_card_ids=previous_card_ids,
+            )
+    except ValueError as exc:
+        return RedirectResponse(
+            url=f"/attempts/{attempt.id}?error={quote_plus(str(exc))}",
+            status_code=303,
+        )
+    db.commit()
+    return RedirectResponse(url=f"/tests/{new_test.id}", status_code=303)
 
 
 def _resolve_generation_provider_and_credential(db: Session, user: User):

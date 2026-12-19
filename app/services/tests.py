@@ -21,23 +21,29 @@ def _auto_test_title() -> str:
     return f"Test taken @ {now.strftime('%Y-%m-%d %H:%M')}"
 
 
+def _load_mcq_cards(db: Session, *, deck_ids: list, exclude_card_ids=None):
+    stmt = (
+        select(Card)
+        .where(Card.deck_id.in_(deck_ids), Card.card_type == "mcq")
+        .order_by(Card.created_at.asc())
+    )
+    if exclude_card_ids:
+        stmt = stmt.where(Card.id.notin_(list(exclude_card_ids)))
+    return db.execute(stmt).scalars().all()
+
+
 def create_test_from_deck(
     db: Session,
     *,
     deck_id,
     created_by_user_id,
     question_count: int | None = None,
+    exclude_card_ids=None,
 ) -> Test:
-    cards = (
-        db.execute(
-            select(Card)
-            .where(Card.deck_id == deck_id, Card.card_type == "mcq")
-            .order_by(Card.created_at.asc())
-        )
-        .scalars()
-        .all()
-    )
+    cards = _load_mcq_cards(db, deck_ids=[deck_id], exclude_card_ids=exclude_card_ids)
     if not cards:
+        if exclude_card_ids:
+            raise ValueError("No new MCQs available for this test.")
         raise ValueError("This deck has no MCQs yet.")
 
     import random
@@ -65,22 +71,19 @@ def create_mock_test(
     deck_ids: list,
     created_by_user_id,
     question_count: int | None = None,
+    exclude_card_ids=None,
 ) -> Test:
     """Create a mock test drawing MCQs from one or more decks."""
     unique_deck_ids = list(dict.fromkeys(deck_ids))
     if not unique_deck_ids:
         raise ValueError("Select at least one deck.")
 
-    cards = (
-        db.execute(
-            select(Card)
-            .where(Card.deck_id.in_(unique_deck_ids), Card.card_type == "mcq")
-            .order_by(Card.created_at.asc())
-        )
-        .scalars()
-        .all()
+    cards = _load_mcq_cards(
+        db, deck_ids=unique_deck_ids, exclude_card_ids=exclude_card_ids
     )
     if not cards:
+        if exclude_card_ids:
+            raise ValueError("No new MCQs available for this test.")
         raise ValueError("The selected decks have no MCQs yet.")
 
     import random
@@ -193,6 +196,7 @@ def build_test_report(db: Session, *, attempt_id):
             .selectinload(TestAttemptAnswer.question)
             .selectinload(TestQuestion.card),
             selectinload(TestAttempt.test).selectinload(Test.test_decks).selectinload(TestDeck.deck),
+            selectinload(TestAttempt.test).selectinload(Test.deck),
         )
         .where(TestAttempt.id == attempt_id)
     ).scalar_one()

@@ -1484,7 +1484,7 @@ def _load_dashboard_recent(db: Session, user: User):
     from app.services.recent_activity import list_recent_items
 
     recent_folder_rows = list_recent_items(
-        db, user_id=user.id, item_type="folder", limit=8
+        db, user_id=user.id, item_type="folder", limit=10
     )
     recent_folders = []
     recent_folder_ids = set()
@@ -1503,7 +1503,7 @@ def _load_dashboard_recent(db: Session, user: User):
         )
 
     recent_deck_rows = list_recent_items(
-        db, user_id=user.id, item_type="deck", limit=8
+        db, user_id=user.id, item_type="deck", limit=10
     )
     recent_decks = []
     recent_deck_ids = set()
@@ -1560,7 +1560,7 @@ def _rank_suggested_decks(
             (getattr(item.deck, "name", "") or "").lower(),
         )
     )
-    return candidates[:12]
+    return candidates[:3]
 
 
 def _record_recent_safe(db: Session, *, user_id, item_type: str, item_id) -> None:
@@ -1625,6 +1625,8 @@ def _dashboard_response(
         }
         for item in displayed_stats
     ]
+    favorite_count = len(favorite_deck_stats)
+    favorite_deck_stats = favorite_deck_stats[:10]
 
     # Folder context
     folders = []
@@ -1739,6 +1741,7 @@ def _dashboard_response(
             "request": request,
             "user": user,
             "deck_stats": favorite_deck_stats,
+            "favorite_count": favorite_count,
             "suggested_decks": suggested_deck_stats,
             "favorite_deck_ids": favorite_deck_ids,
             "has_favorites": has_favorites,
