@@ -32,15 +32,25 @@
     {% if all_attempts %}
       <div class="study-card-grid">
         {% for item in all_attempts %}
-        <a href="/attempts/{{ item.attempt.id }}" class="study-card">
+        {% set is_pending = item.attempt.status == 'in_progress' %}
+        <a href="{{ '/tests/' ~ item.test.id if is_pending else '/attempts/' ~ item.attempt.id }}" class="study-card{% if is_pending %} study-card--pending{% endif %}">
           <div class="study-card__header">
             <span class="study-card__test-title">{{ item.test.title }}</span>
+            {% if is_pending %}
+            <span class="study-card__status study-card__status--pending">In progress</span>
+            {% else %}
             <span class="study-card__date">{{ item.attempt.completed_at.strftime('%b %d, %Y') if item.attempt.completed_at else '—' }}</span>
+            {% endif %}
           </div>
           <div class="study-card__score-row">
+            {% if is_pending %}
+            <span class="study-card__score study-card__score--pending">Resume</span>
+            <span class="study-card__percent study-card__percent--pending">{{ item.attempt.total_questions }} question{{ '' if item.attempt.total_questions == 1 else 's' }}</span>
+            {% else %}
             <span class="study-card__score">{{ item.attempt.score }}/{{ item.attempt.total_questions }}</span>
             {% if item.attempt.total_questions %}
             <span class="study-card__percent">{{ ((item.attempt.score / item.attempt.total_questions) * 100) | round | int }}%</span>
+            {% endif %}
             {% endif %}
           </div>
         </a>

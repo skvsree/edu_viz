@@ -2170,6 +2170,37 @@ ul {
   color: #86efac;
 }
 
+.study-card--pending {
+  border-color: rgba(96, 165, 250, 0.55);
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.14), rgba(15, 23, 42, 0.42));
+}
+
+.study-card__status {
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 0.18rem 0.5rem;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.study-card__status--pending {
+  color: #bfdbfe;
+  background: rgba(37, 99, 235, 0.22);
+  border: 1px solid rgba(96, 165, 250, 0.55);
+}
+
+.study-card__score--pending {
+  font-size: 1.05rem;
+  color: #93c5fd;
+}
+
+.study-card__percent--pending {
+  color: var(--muted);
+  font-weight: 600;
+}
+
 /* Overview page nav items */
 .overview-nav {
   display: grid;
@@ -2573,6 +2604,21 @@ ul {
 
 [data-theme="light"] .study-card__test-title {
   color: #1e293b;
+}
+
+[data-theme="light"] .study-card--pending {
+  border-color: rgba(37, 99, 235, 0.35);
+  background: rgba(239, 246, 255, 0.95);
+}
+
+[data-theme="light"] .study-card__status--pending {
+  color: #1d4ed8;
+  background: rgba(37, 99, 235, 0.12);
+  border-color: rgba(37, 99, 235, 0.35);
+}
+
+[data-theme="light"] .study-card__score--pending {
+  color: #1d4ed8;
 }
 
 [data-theme="light"] .tag-badge {

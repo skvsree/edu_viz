@@ -127,8 +127,12 @@ def list_mock_attempts(db: Session, *, user_id):
             select(TestAttempt)
             .join(Test, TestAttempt.test_id == Test.id)
             .options(selectinload(TestAttempt.test))
-            .where(Test.deck_id.is_(None), TestAttempt.user_id == user_id)
-            .order_by(TestAttempt.completed_at.desc())
+            .where(
+                Test.deck_id.is_(None),
+                TestAttempt.user_id == user_id,
+                TestAttempt.status.in_(["completed", "in_progress"]),
+            )
+            .order_by(TestAttempt.started_at.desc())
         )
         .scalars()
         .all()
@@ -148,6 +152,128 @@ def list_accessible_tests(db: Session, *, deck_id):
     )
 
 
+def _normalize_selected(value):
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _load_test_questions(db: Session, *, test_id, question_ids=None):
+    stmt = (
+        select(TestQuestion)
+        .options(selectinload(TestQuestion.card))
+        .where(TestQuestion.test_id == test_id)
+        .order_by(TestQuestion.position.asc())
+    )
+    if question_ids:
+        stmt = stmt.where(TestQuestion.id.in_(question_ids))
+    return db.execute(stmt).scalars().all()
+
+
+def get_in_progress_attempt(db: Session, *, test_id, user_id):
+    return (
+        db.execute(
+            select(TestAttempt)
+            .options(selectinload(TestAttempt.answers))
+            .where(
+                TestAttempt.test_id == test_id,
+                TestAttempt.user_id == user_id,
+                TestAttempt.status == "in_progress",
+            )
+            .order_by(TestAttempt.started_at.desc())
+        )
+        .scalars()
+        .first()
+    )
+
+
+def _get_attempt_by_id(db: Session, *, attempt_id, test_id, user_id):
+    return (
+        db.execute(
+            select(TestAttempt)
+            .options(selectinload(TestAttempt.answers))
+            .where(
+                TestAttempt.id == attempt_id,
+                TestAttempt.test_id == test_id,
+                TestAttempt.user_id == user_id,
+            )
+        )
+        .scalars()
+        .first()
+    )
+
+
+def _ensure_attempt_answers(db: Session, *, attempt, questions):
+    existing = {answer.question_id: answer for answer in (attempt.answers or [])}
+    rows = []
+    for question in questions:
+        row = existing.get(question.id)
+        if row is None:
+            row = TestAttemptAnswer(
+                attempt_id=attempt.id,
+                question_id=question.id,
+                selected_option_index=None,
+                is_correct=False,
+                notes=question.card.back,
+            )
+            db.add(row)
+            existing[question.id] = row
+        rows.append((question, row))
+    return rows
+
+
+def save_attempt_progress(
+    db: Session,
+    *,
+    test: Test,
+    user_id,
+    answers: dict[str, int | None],
+    attempt_id=None,
+) -> TestAttempt:
+    questions = _load_test_questions(db, test_id=test.id)
+    attempt = None
+    if attempt_id:
+        attempt = _get_attempt_by_id(
+            db, attempt_id=attempt_id, test_id=test.id, user_id=user_id
+        )
+        if attempt is None or attempt.status != "in_progress":
+            raise ValueError("In-progress attempt not found.")
+    else:
+        attempt = get_in_progress_attempt(db, test_id=test.id, user_id=user_id)
+
+    if attempt is None:
+        now = datetime.utcnow()
+        attempt = TestAttempt(
+            test_id=test.id,
+            user_id=user_id,
+            total_questions=len(questions),
+            score=0,
+            status="in_progress",
+            started_at=now,
+            completed_at=now,
+        )
+        db.add(attempt)
+        db.flush()
+
+    rows = _ensure_attempt_answers(db, attempt=attempt, questions=questions)
+    for question, row in rows:
+        key = str(question.id)
+        if key not in answers:
+            continue
+        selected = _normalize_selected(answers.get(key))
+        row.selected_option_index = selected
+        row.is_correct = (
+            selected is not None and selected == question.card.mcq_answer_index
+        )
+        row.notes = question.card.back
+    attempt.total_questions = len(questions)
+    attempt.score = sum(1 for _question, row in rows if row.is_correct)
+    return attempt
+
+
 def submit_attempt(
     db: Session,
     *,
@@ -155,36 +281,49 @@ def submit_attempt(
     user_id,
     answers: dict[str, int | None],
     question_ids: list[str] | None = None,
+    attempt_id=None,
 ) -> TestAttempt:
-    stmt = (
-        select(TestQuestion)
-        .options(selectinload(TestQuestion.card))
-        .where(TestQuestion.test_id == test.id)
-        .order_by(TestQuestion.position.asc())
+    questions = _load_test_questions(
+        db, test_id=test.id, question_ids=question_ids
     )
-    if question_ids:
-        stmt = stmt.where(TestQuestion.id.in_(question_ids))
-    questions = db.execute(stmt).scalars().all()
-    attempt = TestAttempt(test_id=test.id, user_id=user_id, total_questions=len(questions), score=0)
-    db.add(attempt)
-    db.flush()
+    attempt = None
+    if attempt_id:
+        attempt = _get_attempt_by_id(
+            db, attempt_id=attempt_id, test_id=test.id, user_id=user_id
+        )
+        if attempt is None or attempt.status != "in_progress":
+            raise ValueError("In-progress attempt not found.")
+    else:
+        attempt = get_in_progress_attempt(db, test_id=test.id, user_id=user_id)
 
+    if attempt is None:
+        now = datetime.utcnow()
+        attempt = TestAttempt(
+            test_id=test.id,
+            user_id=user_id,
+            total_questions=len(questions),
+            score=0,
+            status="in_progress",
+            started_at=now,
+            completed_at=now,
+        )
+        db.add(attempt)
+        db.flush()
+
+    rows = _ensure_attempt_answers(db, attempt=attempt, questions=questions)
     score = 0
-    for question in questions:
-        selected = answers.get(str(question.id))
-        is_correct = selected == question.card.mcq_answer_index
+    for question, row in rows:
+        selected = _normalize_selected(answers.get(str(question.id)))
+        is_correct = selected is not None and selected == question.card.mcq_answer_index
         if is_correct:
             score += 1
-        db.add(
-            TestAttemptAnswer(
-                attempt_id=attempt.id,
-                question_id=question.id,
-                selected_option_index=selected,
-                is_correct=is_correct,
-                notes=question.card.back,
-            )
-        )
+        row.selected_option_index = selected
+        row.is_correct = is_correct
+        row.notes = question.card.back
+    attempt.total_questions = len(questions)
     attempt.score = score
+    attempt.status = "completed"
+    attempt.completed_at = datetime.utcnow()
     return attempt
 
 
@@ -203,7 +342,11 @@ def build_test_report(db: Session, *, attempt_id):
     all_attempts = (
         db.execute(
             select(TestAttempt)
-            .where(TestAttempt.test_id == attempt.test_id, TestAttempt.user_id == attempt.user_id)
+            .where(
+                TestAttempt.test_id == attempt.test_id,
+                TestAttempt.user_id == attempt.user_id,
+                TestAttempt.status == "completed",
+            )
             .order_by(TestAttempt.completed_at.desc())
         )
         .scalars()
@@ -221,8 +364,12 @@ def user_attempts_for_test(db: Session, *, test_id, user_id):
     return (
         db.execute(
             select(TestAttempt)
-            .where(TestAttempt.test_id == test_id, TestAttempt.user_id == user_id)
-            .order_by(TestAttempt.completed_at.desc())
+            .where(
+                TestAttempt.test_id == test_id,
+                TestAttempt.user_id == user_id,
+                TestAttempt.status.in_(["completed", "in_progress"]),
+            )
+            .order_by(TestAttempt.started_at.desc())
         )
         .scalars()
         .all()

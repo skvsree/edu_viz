@@ -148,6 +148,12 @@ def test_take_test_page_allows_mock_test_with_accessible_decks():
         def scalar_one_or_none(self):
             return test
 
+        def scalars(self):
+            return self
+
+        def first(self):
+            return None
+
     db.execute = lambda stmt: Result()
     response = content.take_test_page(
         str(test.id), make_request(path=f"/tests/{test.id}"), user=user, db=db
@@ -172,6 +178,12 @@ def test_submit_test_allows_mock_test_with_accessible_decks():
     class Result:
         def scalar_one_or_none(self):
             return test
+
+        def scalars(self):
+            return self
+
+        def first(self):
+            return None
 
     db.execute = lambda stmt: Result()
     question_id = uuid4()

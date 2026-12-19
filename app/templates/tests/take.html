@@ -44,11 +44,15 @@
             <div class="test-header">
               <p class="panel-label">Test in progress</p>
               <div class="test-counter">
+                <span id="save-status" class="muted" aria-live="polite"></span>
                 <span id="question-counter">1 of {{ questions | length }}</span>
               </div>
             </div>
             
             <form id="test-form" method="post" action="/tests/{{ test.id }}/submit">
+              {% if attempt_id %}
+              <input type="hidden" name="attempt_id" value="{{ attempt_id }}" />
+              {% endif %}
               {% for question in questions %}
               <input type="hidden" name="question_ids" value="{{ question.id }}" />
               {% endfor %}
@@ -60,7 +64,7 @@
                     <div class="test-options">
                       {% for option in question.card.mcq_options or [] %}
                         <label class="test-option">
-                          <input type="radio" name="question_{{ question.id }}" value="{{ loop.index0 }}" required />
+                          <input type="radio" name="question_{{ question.id }}" value="{{ loop.index0 }}" {% if saved_answers.get(question.id|string) == loop.index0 %}checked{% endif %} required />
                           <span class="test-option-text math-content">{{ option | sanitize | safe }}</span>
                         </label>
                       {% endfor %}
@@ -116,8 +120,18 @@
       (function() {
         const questions = {{ questions | map(attribute='id') | map('string') | list | tojson }};
         const totalQuestions = questions.length;
-        let currentIndex = 0;
+        const savedAnswers = {{ saved_answers | tojson }};
+        let attemptId = {{ attempt_id | tojson }};
         const answers = {};
+        Object.keys(savedAnswers || {}).forEach(function(questionId) {
+          answers[questionId] = String(savedAnswers[questionId]);
+        });
+        let currentIndex = questions.findIndex(function(questionId) {
+          return answers[questionId] === undefined;
+        });
+        if (currentIndex === -1) {
+          currentIndex = Math.max(0, totalQuestions - 1);
+        }
 
         const questionContainer = document.getElementById('question-container');
         const slides = questionContainer.querySelectorAll('.test-question-slide');
@@ -125,6 +139,7 @@
         const nextBtn = document.getElementById('next-btn');
         const submitBtn = document.getElementById('submit-btn');
         const counterEl = document.getElementById('question-counter');
+        const saveStatusEl = document.getElementById('save-status');
 
         function isCurrentQuestionAnswered() {
           const currentSlide = slides[currentIndex];
@@ -166,17 +181,41 @@
           }
         }
 
+        function persistProgress() {
+          if (saveStatusEl) saveStatusEl.textContent = 'Saving…';
+          fetch(`/tests/{{ test.id }}/progress`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ attempt_id: attemptId, answers: answers }),
+            keepalive: true,
+          })
+            .then(function(response) {
+              if (!response.ok) throw new Error('save failed');
+              return response.json();
+            })
+            .then(function(data) {
+              if (data && data.attempt_id) attemptId = data.attempt_id;
+              if (saveStatusEl) saveStatusEl.textContent = 'Saved';
+            })
+            .catch(function() {
+              if (saveStatusEl) saveStatusEl.textContent = 'Could not save';
+            });
+        }
+
         // Enable/disable nav buttons when a radio option is selected
         slides.forEach(slide => {
           slide.querySelectorAll('input[type="radio"]').forEach(radio => {
             radio.addEventListener('change', () => {
+              saveCurrentAnswer();
               updateNavButtons();
+              persistProgress();
             });
           });
         });
 
         prevBtn.addEventListener('click', () => {
           saveCurrentAnswer();
+          persistProgress();
           if (currentIndex > 0) {
             currentIndex--;
             updateSlide();
@@ -185,6 +224,7 @@
 
         nextBtn.addEventListener('click', () => {
           saveCurrentAnswer();
+          persistProgress();
           if (currentIndex < totalQuestions - 1) {
             currentIndex++;
             updateSlide();

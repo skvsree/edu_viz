@@ -64,8 +64,10 @@ from app.services.tests import (
     build_test_report,
     create_mock_test,
     create_test_from_deck,
+    get_in_progress_attempt,
     list_accessible_tests,
     list_mock_attempts,
+    save_attempt_progress,
     submit_attempt,
     user_attempts_for_test,
 )
@@ -1308,8 +1310,16 @@ def take_test_page(test_id: str, request: Request, user: User = Depends(current_
         raise HTTPException(status_code=404)
 
     questions = sorted(test.questions, key=lambda item: item.position)
-    import random
-    random.shuffle(questions)
+
+    attempt = get_in_progress_attempt(db, test_id=test.id, user_id=user.id)
+    attempt_id = None
+    saved_answers: dict[str, int] = {}
+    if attempt is not None and getattr(attempt, "status", None) == "in_progress":
+        attempt_id = str(attempt.id)
+        for answer in getattr(attempt, "answers", None) or []:
+            selected = getattr(answer, "selected_option_index", None)
+            if selected is not None:
+                saved_answers[str(answer.question_id)] = selected
 
     return templates.TemplateResponse(
         "tests/take.html",
@@ -1318,9 +1328,60 @@ def take_test_page(test_id: str, request: Request, user: User = Depends(current_
             "user": user,
             "test": test,
             "questions": questions,
+            "attempt_id": attempt_id,
+            "saved_answers": saved_answers,
             "title": test.title,
         },
     )
+
+
+@router.post("/tests/{test_id}/progress")
+async def save_test_progress(
+    test_id: str,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    test = db.execute(
+        select(Test)
+        .options(
+            selectinload(Test.questions).selectinload(TestQuestion.card),
+            selectinload(Test.deck),
+            selectinload(Test.test_decks).selectinload(TestDeck.deck),
+        )
+        .where(Test.id == test_id)
+    ).scalar_one_or_none()
+    if not test:
+        raise HTTPException(status_code=404)
+    if getattr(test, "deck", None) is not None:
+        allowed = can_access_tests(user, test.deck)
+    else:
+        allowed = can_access_mock_test(user, test)
+    if not allowed:
+        raise HTTPException(status_code=404)
+
+    try:
+        payload = await request.json()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail="Invalid progress payload.") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Invalid progress payload.")
+    answers = payload.get("answers") or {}
+    if not isinstance(answers, dict):
+        raise HTTPException(status_code=400, detail="Invalid answers payload.")
+    attempt_id = payload.get("attempt_id") or None
+    try:
+        attempt = save_attempt_progress(
+            db,
+            test=test,
+            user_id=user.id,
+            answers=answers,
+            attempt_id=attempt_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    db.commit()
+    return {"ok": True, "attempt_id": str(attempt.id)}
 
 
 @router.post("/tests/{test_id}/submit")
@@ -1349,10 +1410,36 @@ async def submit_test(
     answers: dict[str, int | None] = {}
     form = await request.form()
     question_ids = [value for key, value in form.multi_items() if key == "question_ids" and value]
+    attempt_id = form.get("attempt_id") or None
     for key, value in form.items():
         if key.startswith("question_") and key != "question_ids":
             answers[key.removeprefix("question_")] = int(value) if value != "" else None
-    attempt = submit_attempt(db, test=test, user_id=user.id, answers=answers, question_ids=question_ids or None)
+    try:
+        if attempt_id:
+            attempt = submit_attempt(
+                db,
+                test=test,
+                user_id=user.id,
+                answers=answers,
+                question_ids=question_ids or None,
+                attempt_id=attempt_id,
+            )
+        else:
+            attempt = submit_attempt(
+                db,
+                test=test,
+                user_id=user.id,
+                answers=answers,
+                question_ids=question_ids or None,
+            )
+    except ValueError:
+        attempt = submit_attempt(
+            db,
+            test=test,
+            user_id=user.id,
+            answers=answers,
+            question_ids=question_ids or None,
+        )
     db.commit()
     return RedirectResponse(url=f"/attempts/{attempt.id}", status_code=303)
 
@@ -1367,6 +1454,8 @@ def attempt_report_page(
     attempt, summary = build_test_report(db, attempt_id=attempt_id)
     if attempt.user_id != user.id and user.role != ROLE_SYSTEM_ADMIN:
         raise HTTPException(status_code=404)
+    if getattr(attempt, "status", None) == "in_progress":
+        return RedirectResponse(url=f"/tests/{attempt.test_id}", status_code=303)
     test = attempt.test
     if getattr(test, "deck_id", None):
         decks = [test.deck] if getattr(test, "deck", None) else []
