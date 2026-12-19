@@ -16,7 +16,7 @@
   {% endif %}
 
   {% if recent_folders or recent_decks %}
-  <section class="card dashboard-recent">
+  <section class="card dashboard-recent" data-walkthrough="recent">
     <div class="section-heading dashboard-decks__heading">
       <div>
         <p class="panel-label">Pick up where you left off</p>
@@ -59,7 +59,7 @@
   {% endif %}
 
   {% if not has_favorites %}
-  <section class="card dashboard-onboarding">
+  <section class="card dashboard-onboarding" data-walkthrough="onboarding">
     <div class="section-heading">
       <div>
         <p class="panel-label">Get started</p>
@@ -75,7 +75,7 @@
   {% endif %}
 
   {# Favorites section #}
-  <section class="card dashboard-decks">
+  <section class="card dashboard-decks" data-walkthrough="favorites">
     <div class="section-heading dashboard-decks__heading">
       <div>
         <p class="panel-label">Your starred decks</p>
@@ -88,13 +88,14 @@
           </div>
         </div>
       </div>
-      <div class="dashboard-actions">
+      <div class="dashboard-actions" data-walkthrough="actions">
         <div class="metric-pill">
           <strong>{{ favorite_count }}</strong>
           <span>Favorites</span>
         </div>
         <a href="/decks/browse" class="button button-small">Browse Decks</a>
         <a href="/mock-tests" class="button button-small button-secondary">Mock Test</a>
+        <button type="button" class="button button-small button-secondary" data-walkthrough-start>Tour</button>
         {% if can_manage_decks %}
           <a
             href="/dashboard?modal=create"
@@ -145,7 +146,7 @@
   </section>
 
   {% if suggested_decks %}
-  <section class="card dashboard-decks">
+  <section class="card dashboard-decks" data-walkthrough="suggested">
     <div class="section-heading dashboard-decks__heading">
       <div>
         <p class="panel-label">{% if recent_folders or recent_decks %}Based on your recent activity{% else %}Recommended for you{% endif %}</p>
@@ -922,5 +923,297 @@
   .create-folder-picker__btn--selected svg {
     opacity: 1;
   }
+
+  .walkthrough-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 10050;
+    pointer-events: none;
+  }
+  .walkthrough-overlay[hidden] {
+    display: none;
+  }
+  .walkthrough-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    background: transparent;
+    pointer-events: auto;
+  }
+  .walkthrough-overlay--centered .walkthrough-backdrop {
+    background: rgba(7, 17, 31, 0.72);
+  }
+  .walkthrough-spotlight {
+    position: fixed;
+    z-index: 1;
+    border-radius: 14px;
+    border: 2px solid #60a5fa;
+    box-shadow: 0 0 0 9999px rgba(7, 17, 31, 0.72);
+    pointer-events: none;
+    transition: top 0.18s ease, left 0.18s ease, width 0.18s ease, height 0.18s ease;
+  }
+  .walkthrough-spotlight[hidden] {
+    display: none;
+  }
+  .walkthrough-card {
+    position: fixed;
+    z-index: 2;
+    width: min(360px, calc(100vw - 32px));
+    padding: 1rem 1.1rem;
+    border-radius: 14px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-strong);
+    color: var(--text);
+    box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
+    pointer-events: auto;
+  }
+  [data-theme="light"] .walkthrough-overlay--centered .walkthrough-backdrop {
+    background: rgba(241, 245, 249, 0.82);
+  }
+  [data-theme="light"] .walkthrough-spotlight {
+    border-color: #2563eb;
+    box-shadow: 0 0 0 9999px rgba(241, 245, 249, 0.82);
+  }
+  [data-theme="light"] .walkthrough-card {
+    box-shadow: 0 18px 50px rgba(15, 23, 42, 0.18);
+  }
+  .walkthrough-card .section-subtitle {
+    margin: 0.15rem 0 0.4rem;
+  }
+  .walkthrough-card .muted {
+    margin: 0;
+    line-height: 1.45;
+  }
+  .walkthrough-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    margin-top: 1rem;
+  }
+  .walkthrough-nav {
+    display: flex;
+    gap: 0.5rem;
+  }
+  @media (max-width: 640px) {
+    .walkthrough-card {
+      padding: 0.9rem;
+    }
+  }
 </style>
+
+<div id="home-walkthrough" class="walkthrough-overlay" hidden aria-hidden="true">
+  <div class="walkthrough-backdrop" data-walkthrough-close></div>
+  <div class="walkthrough-spotlight" data-walkthrough-spotlight hidden></div>
+  <div class="walkthrough-card" role="dialog" aria-modal="true" aria-labelledby="walkthrough-title">
+    <p class="panel-label" data-walkthrough-step-label>Home tour</p>
+    <h2 id="walkthrough-title" class="section-subtitle" data-walkthrough-title>Welcome</h2>
+    <p class="muted" data-walkthrough-body></p>
+    <div class="walkthrough-footer">
+      <button type="button" class="button button-small button-secondary" data-walkthrough-skip>Skip</button>
+      <div class="walkthrough-nav">
+        <button type="button" class="button button-small button-secondary" data-walkthrough-back>Back</button>
+        <button type="button" class="button button-small" data-walkthrough-next>Next</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  (() => {
+    const overlay = document.getElementById("home-walkthrough");
+    if (!overlay) return;
+
+    const STORAGE_KEY = "eduVizHomeWalkthroughSeen";
+    const spotlight = overlay.querySelector("[data-walkthrough-spotlight]");
+    const card = overlay.querySelector(".walkthrough-card");
+    const titleEl = overlay.querySelector("[data-walkthrough-title]");
+    const bodyEl = overlay.querySelector("[data-walkthrough-body]");
+    const stepLabel = overlay.querySelector("[data-walkthrough-step-label]");
+    const backBtn = overlay.querySelector("[data-walkthrough-back]");
+    const nextBtn = overlay.querySelector("[data-walkthrough-next]");
+    const skipBtn = overlay.querySelector("[data-walkthrough-skip]");
+    const startBtn = document.querySelector("[data-walkthrough-start]");
+
+    const allSteps = [
+      {
+        title: "Welcome to your home page",
+        body: "This is your study home. Here is a quick tour of what you can do here.",
+        target: null,
+      },
+      {
+        title: "Recent activity",
+        body: "Jump back into the folders and decks you opened recently.",
+        target: '[data-walkthrough="recent"]',
+      },
+      {
+        title: "Choose your path",
+        body: "Pick NEET or NCERT to jump straight to the right decks.",
+        target: '[data-walkthrough="onboarding"]',
+      },
+      {
+        title: "Your favorites",
+        body: "Your starred decks live here. Open, review, or test them quickly.",
+        target: '[data-walkthrough="favorites"]',
+      },
+      {
+        title: "Suggested decks",
+        body: "Recommendations based on your recent activity and study path.",
+        target: '[data-walkthrough="suggested"]',
+      },
+      {
+        title: "Quick actions",
+        body: "Browse all decks, start a mock test, or replay this tour anytime.",
+        target: '[data-walkthrough="actions"]',
+      },
+    ];
+    const steps = allSteps.filter(
+      (step) => !step.target || document.querySelector(step.target)
+    );
+
+    let index = 0;
+    let active = false;
+
+    function hasSeen() {
+      try {
+        return localStorage.getItem(STORAGE_KEY) === "1";
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function markSeen() {
+      try {
+        localStorage.setItem(STORAGE_KEY, "1");
+      } catch (_) {}
+    }
+
+    function positionFor(target) {
+      const rect = target.getBoundingClientRect();
+      const pad = 8;
+      const top = Math.max(0, rect.top - pad);
+      const left = Math.max(0, rect.left - pad);
+      const width = Math.min(window.innerWidth, rect.width + pad * 2);
+      const height = Math.min(window.innerHeight, rect.height + pad * 2);
+      spotlight.hidden = false;
+      spotlight.style.top = `${top}px`;
+      spotlight.style.left = `${left}px`;
+      spotlight.style.width = `${width}px`;
+      spotlight.style.height = `${height}px`;
+
+      const cardRect = card.getBoundingClientRect();
+      const cardHeight = cardRect.height || 180;
+      const cardWidth = cardRect.width || Math.min(360, window.innerWidth - 32);
+      const gap = 16;
+      let cardTop;
+      if (rect.bottom + gap + cardHeight <= window.innerHeight) {
+        cardTop = rect.bottom + gap;
+      } else if (rect.top - gap - cardHeight >= 0) {
+        cardTop = rect.top - gap - cardHeight;
+      } else {
+        cardTop = Math.max(16, window.innerHeight - cardHeight - 16);
+      }
+      const cardLeft = Math.min(
+        Math.max(16, rect.left),
+        Math.max(16, window.innerWidth - cardWidth - 16)
+      );
+      card.style.top = `${cardTop}px`;
+      card.style.left = `${cardLeft}px`;
+    }
+
+    function render() {
+      const step = steps[index];
+      stepLabel.textContent = `Home tour · ${index + 1} of ${steps.length}`;
+      titleEl.textContent = step.title;
+      bodyEl.textContent = step.body;
+      backBtn.disabled = index === 0;
+      nextBtn.textContent = index === steps.length - 1 ? "Done" : "Next";
+
+      const target = step.target ? document.querySelector(step.target) : null;
+      overlay.classList.toggle("walkthrough-overlay--centered", !target);
+      if (!target) {
+        spotlight.hidden = true;
+        card.style.top = "50%";
+        card.style.left = "50%";
+        card.style.transform = "translate(-50%, -50%)";
+        return;
+      }
+
+      card.style.transform = "none";
+      target.scrollIntoView({ block: "center", behavior: "auto" });
+      requestAnimationFrame(() => positionFor(target));
+    }
+
+    function show(startIndex = 0) {
+      active = true;
+      index = Math.max(0, Math.min(startIndex, steps.length - 1));
+      overlay.hidden = false;
+      overlay.setAttribute("aria-hidden", "false");
+      render();
+      nextBtn.focus();
+    }
+
+    function close(mark = true) {
+      active = false;
+      overlay.hidden = true;
+      overlay.setAttribute("aria-hidden", "true");
+      if (mark) markSeen();
+    }
+
+    nextBtn.addEventListener("click", () => {
+      if (index >= steps.length - 1) {
+        close();
+      } else {
+        index += 1;
+        render();
+      }
+    });
+    backBtn.addEventListener("click", () => {
+      if (index > 0) {
+        index -= 1;
+        render();
+      }
+    });
+    skipBtn.addEventListener("click", () => close());
+    overlay.querySelector("[data-walkthrough-close]")?.addEventListener("click", () => close());
+    startBtn?.addEventListener("click", () => show(0));
+
+    document.addEventListener("keydown", (event) => {
+      if (!active) return;
+      if (event.key === "Escape") {
+        close();
+      } else if (event.key === "ArrowRight") {
+        nextBtn.click();
+      } else if (event.key === "ArrowLeft") {
+        backBtn.click();
+      }
+    });
+
+    window.addEventListener("resize", () => {
+      if (!active) return;
+      const step = steps[index];
+      const target = step.target ? document.querySelector(step.target) : null;
+      if (target) positionFor(target);
+    });
+    window.addEventListener(
+      "scroll",
+      () => {
+        if (!active) return;
+        const step = steps[index];
+        const target = step.target ? document.querySelector(step.target) : null;
+        if (target) positionFor(target);
+      },
+      { passive: true }
+    );
+
+    function maybeAutoShow() {
+      if (!hasSeen()) show(0);
+    }
+    if (document.readyState === "complete") {
+      setTimeout(maybeAutoShow, 500);
+    } else {
+      window.addEventListener("load", () => setTimeout(maybeAutoShow, 500), { once: true });
+    }
+  })();
+</script>
 {% endblock %}

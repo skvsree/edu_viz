@@ -172,6 +172,27 @@ def test_dashboard_shows_deck_actions_for_manageable_deck():
     assert f"/decks/{deck.id}" in body
 
 
+def test_dashboard_includes_home_walkthrough_overlay():
+    org_id = uuid4()
+    user = SimpleNamespace(
+        id=uuid4(),
+        role=ROLE_ADMIN,
+        organization_id=org_id,
+        email="admin@example.com",
+        identity_sub="admin-sub",
+        organization=SimpleNamespace(name="Northwind Academy"),
+    )
+    with patch.object(pages, "list_accessible_deck_stats", lambda db, *, user: []):
+        response = pages.dashboard(make_request(), user=user, db=FakeDB())
+
+    body = render_body(response)
+    assert 'id="home-walkthrough"' in body
+    assert 'data-walkthrough="favorites"' in body
+    assert 'data-walkthrough="actions"' in body
+    assert "data-walkthrough-start" in body
+    assert "Take test again" not in body
+
+
 def test_create_deck_validation_error_reopens_create_modal():
     user = SimpleNamespace(
         id=uuid4(),
